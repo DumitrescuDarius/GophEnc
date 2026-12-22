@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.png" alt="GophEnc logo" width="280" />
+</p>
+
 # GophEnc — Standard & Compact x86-32 Machine Code Encoder (Go)
 
 > **Team Members:** *(fill in before submission)*
