@@ -4,9 +4,9 @@
 
 # GophEnc — Standard & Compact x86-32 Machine Code Encoder (Go)
 
-> **Team Members:** *(fill in before submission)*
-> - First Name Last Name — Group `XXX`
-> - First Name Last Name — Group `XXX`
+> **Team Members:**
+> - Dumitrescu Darius - Ioan
+> - Varia Ana - Maria
 
 ## Overview
 
