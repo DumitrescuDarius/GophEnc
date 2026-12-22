@@ -1,0 +1,20 @@
+# Compiled binaries & build artifacts
+/gophenc
+/x86enc
+*.o
+*.bin
+*.cmp
+*.out
+*.exe
+*.test
+
+# Datasets
+/data/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
