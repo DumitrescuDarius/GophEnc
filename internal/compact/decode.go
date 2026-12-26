@@ -7,229 +7,6 @@ import (
 	"gophenc/internal/ir"
 )
 
-func zigzagDec(v uint32) int32 { return int32((v >> 1) ^ -(v & 1)) }
-
-func getBits(d *ransDecoder, nbits int) uint32 {
-	var out uint32
-	shift := 0
-	for nbits > 0 {
-		k := nbits
-		if k > 8 {
-			k = 8
-		}
-		out |= d.getUniform(1<<k) << shift
-		shift += k
-		nbits -= k
-	}
-	return out
-}
-
-func getClassed(d *ransDecoder, cdf []uint16) uint32 {
-	nclasses := len(cdf) - 1
-	c := d.getCDF(cdf)
-	if c <= 3 {
-		return uint32(c)
-	}
-	if c == nclasses-1 {
-		return getBits(d, 32)
-	}
-	bits := c - 2
-	return (1 << bits) + getBits(d, bits)
-}
-
-func getS32(d *ransDecoder, m *Model) int32 {
-	return zigzagDec(getClassed(d, m.IntClassCDF[0][:]))
-}
-
-func getU32Small(d *ransDecoder, m *Model) uint32 {
-	return getClassed(d, m.IntClassCDF[1][:])
-}
-
-func getDelta(d *ransDecoder, m *Model) int32 {
-	return zigzagDec(getClassed(d, m.DeltaClassCDF[:]))
-}
-
-func getStackDisp8(d *ransDecoder, m *Model) int8 {
-	if d.getBit(3600) {
-		return int8(getS32(d, m) * 4)
-	}
-	return int8(getBits(d, 8))
-}
-
-func getSymName(d *ransDecoder, m *Model) string {
-	id := d.getCDF(m.StdSymCDF[:])
-	if id < stdSymCount {
-		return stdSyms[id]
-	}
-	n := int(getU32Small(d, m))
-	buf := make([]byte, n)
-	for i := 0; i < n; i++ {
-		if d.getBit(3200) {
-			buf[i] = byte('a' + d.getUniform(26))
-		} else {
-			buf[i] = byte(getBits(d, 8))
-		}
-	}
-	return string(buf)
-}
-
-func getSectionBytes(d *ransDecoder, m *Model, isRodata bool) []byte {
-	n := int(getU32Small(d, m))
-	useLZ := n >= 16
-	buf := make([]byte, 0, n)
-	var prev byte
-	for len(buf) < n {
-		if useLZ && len(buf) >= 4 && len(buf)+4 <= n {
-			if d.getBit(256) {
-				dist := int(d.getUniform(uint32(len(buf)))) + 1
-				mlen := int(getU32Small(d, m)) + 4
-				start := len(buf) - dist
-				for k := 0; k < mlen && len(buf) < n; k++ {
-					buf = append(buf, buf[start+k])
-				}
-				prev = buf[len(buf)-1]
-				continue
-			}
-		}
-		var b byte
-		if isRodata {
-			ctx := rodataCtxBucket(prev)
-			b = byte(d.getCDF(m.RodataCDF[ctx][:]))
-		} else {
-			ctx := dataCtxBucket(prev, len(buf))
-			b = byte(d.getCDF(m.DataCDF[ctx][:]))
-		}
-		buf = append(buf, b)
-		prev = b
-	}
-	return buf
-}
-
-func getRelocOnly(d *ransDecoder, m *Model, numCSyms int, roLen, daLen, bssLen uint32, roStarts []uint32) immOrReloc {
-	var irv immOrReloc
-	irv.isReloc = true
-	avail := availRelocKinds(numCSyms, roLen, daLen, bssLen)
-	isText := true
-	if len(avail) > 0 {
-		isText = d.getBit(32)
-	}
-	if isText {
-		irv.kind = 3
-	} else if len(avail) == 1 {
-		irv.kind = avail[0]
-	} else {
-		irv.kind = avail[d.getUniform(uint32(len(avail)))]
-	}
-	if irv.kind == 4 {
-		if numCSyms > 1 {
-			irv.symIdx = d.getUniform(uint32(numCSyms))
-		}
-		irv.addend = getS32(d, m)
-		return irv
-	}
-	if irv.kind == 0 && len(roStarts) > 0 {
-		if d.getBit(3900) {
-			if len(roStarts) > 1 {
-				irv.addend = int32(roStarts[d.getUniform(uint32(len(roStarts)))])
-			} else {
-				irv.addend = int32(roStarts[0])
-			}
-			return irv
-		}
-	}
-	bound := sectionBound(irv.kind, roLen, daLen, bssLen)
-	if bound > 0 && bound <= 2048 {
-		if d.getBit(4000) {
-			if irv.kind == 1 || irv.kind == 2 {
-				if d.getBit(2400) {
-					irv.addend = 0
-					return irv
-				}
-				if bound >= 4 && d.getBit(3600) {
-					irv.addend = int32(d.getUniform(bound/4+1) * 4)
-					return irv
-				}
-			}
-			irv.addend = int32(d.getUniform(bound + 1))
-		} else {
-			irv.addend = getS32(d, m)
-		}
-	} else {
-		irv.addend = getS32(d, m)
-	}
-	return irv
-}
-
-func getImmOrReloc(d *ransDecoder, m *Model, relocProb uint16, numCSyms int, roLen, daLen, bssLen uint32, roStarts []uint32) immOrReloc {
-	if !d.getBit(relocProb) {
-		return immOrReloc{isReloc: false, lit: uint32(getS32(d, m))}
-	}
-	return getRelocOnly(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
-}
-
-func getMemOp(d *ransDecoder, m *Model, numCSyms int, roLen, daLen, bssLen uint32, roStarts []uint32) memOp {
-	var mo memOp
-	mo.mode = uint8(d.getCDF(m.MemModeCDF[:]))
-	switch mo.mode {
-	case 0, 1:
-		mo.disp8 = getStackDisp8(d, m)
-	case 2:
-		mo.disp32 = getImmOrReloc(d, m, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-	case 3:
-		mo.reg = uint8(d.getCDF(m.RegCDF[3][:]))
-	case 4:
-		mo.reg = uint8(d.getCDF(m.RegCDF[3][:]))
-		mo.disp8 = int8(getS32(d, m))
-	case 5:
-		mo.ss = uint8(d.getUniform(4))
-		mo.reg = uint8(d.getCDF(m.RegCDF[3][:]))
-		mo.disp32 = getImmOrReloc(d, m, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-	}
-	return mo
-}
-
-// emitMemOpBytes appends ModR/M + optional SIB + displacement bytes for mo
-// with ModR/M reg field = regField. Returns (hasReloc, relocOffRelativeToModRM, disp32).
-func emitMemOpBytes(dst *[]byte, regField int, mo memOp) (bool, int, immOrReloc) {
-	rf := byte((regField & 7) << 3)
-	switch mo.mode {
-	case 0: // disp8(%ebp)
-		*dst = append(*dst, 0x45|rf, byte(mo.disp8))
-		return false, 0, immOrReloc{}
-	case 1: // (%esp) or disp8(%esp)
-		if mo.disp8 == 0 {
-			*dst = append(*dst, 0x04|rf, 0x24)
-		} else {
-			*dst = append(*dst, 0x44|rf, 0x24, byte(mo.disp8))
-		}
-		return false, 0, immOrReloc{}
-	case 2: // disp32
-		*dst = append(*dst, 0x05|rf)
-		if mo.disp32.isReloc {
-			*dst = binary.LittleEndian.AppendUint32(*dst, 0)
-			return true, 1, mo.disp32
-		}
-		*dst = binary.LittleEndian.AppendUint32(*dst, mo.disp32.lit)
-		return false, 0, immOrReloc{}
-	case 3: // (%reg)
-		*dst = append(*dst, rf|(mo.reg&7))
-		return false, 0, immOrReloc{}
-	case 4: // disp8(%reg)
-		*dst = append(*dst, 0x40|rf|(mo.reg&7), byte(mo.disp8))
-		return false, 0, immOrReloc{}
-	case 5: // disp32(,%reg,scale)
-		sib := (mo.ss << 6) | ((mo.reg & 7) << 3) | 5
-		*dst = append(*dst, 0x04|rf, sib)
-		if mo.disp32.isReloc {
-			*dst = binary.LittleEndian.AppendUint32(*dst, 0)
-			return true, 2, mo.disp32
-		}
-		*dst = binary.LittleEndian.AppendUint32(*dst, mo.disp32.lit)
-		return false, 0, immOrReloc{}
-	}
-	return false, 0, immOrReloc{}
-}
-
 type decBrKind uint8
 
 const (
@@ -251,6 +28,22 @@ type decInsn struct {
 	relocIRV  immOrReloc
 }
 
+func decInsnToCached(di decInsn) cachedInsn {
+	cb := append([]byte(nil), di.bytes...)
+	if di.hasReloc {
+		for k := di.relocOff; k < di.relocOff+4 && k < len(cb); k++ {
+			cb[k] = 0
+		}
+	}
+	return cachedInsn{
+		bytes:     cb,
+		hasReloc:  di.hasReloc,
+		relocOff:  di.relocOff,
+		relocType: di.relocType,
+		relocIRV:  di.relocIRV,
+	}
+}
+
 // Decode decompresses a .cmp bitstream into an ir.Program using DefaultModel.
 func Decode(data []byte) (*ir.Program, error) {
 	return DecodeWithModel(data, &DefaultModel)
@@ -258,25 +51,29 @@ func Decode(data []byte) (*ir.Program, error) {
 
 // DecodeWithModel decompresses a .cmp bitstream using a caller-supplied Model.
 func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
-	d, ok := newRansDecoder(data)
-	if !ok {
-		return nil, fmt.Errorf("compact stream too short")
-	}
-
+	d := newACDecoder(data)
 	prog := ir.NewProgram()
 
-	// 1. Header flags
-	hasData := d.getBit(2048)
-	hasRodata := d.getBit(2400)
-	hasBss := d.getBit(1200)
-	hasExtraGlobs := d.getBit(1000)
-	hasExt := d.getBit(3200)
-	hasDataRelocs := d.getBit(200)
-	mainAt0 := d.getBit(3600)
+	// 1. Joint Header flags
+	hasExt := d.getBit(m.HdrBitProb[0])
+	extOff := 0
+	if hasExt {
+		extOff = 1
+	}
+	hasData := d.getBit(m.HdrBitProb[1+extOff])
+	hasRodata := d.getBit(m.HdrBitProb[3+extOff])
+	hasBss := d.getBit(m.HdrBitProb[5])
+	hasExtraGlobs := d.getBit(m.HdrBitProb[6])
+	hasDataRelocs := d.getBit(m.HdrBitProb[7])
+	mainAt0 := d.getBit(m.HdrBitProb[8+extOff])
 
 	// 2. Non-text sections
 	if hasBss {
-		prog.BssSize = getU32Small(d, m)
+		if d.getBit(3400) {
+			prog.BssSize = (getU32Ctx(d, m, intCtxLen, 0x3FFFFFFF) + 1) * 4
+		} else {
+			prog.BssSize = getU32Ctx(d, m, intCtxLen, 0xFFFFFFFF) + 1
+		}
 	}
 	if hasRodata {
 		prog.Rodata = getSectionBytes(d, m, true)
@@ -285,21 +82,23 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 		prog.Data = getSectionBytes(d, m, false)
 	}
 
-	// 3. External symbols
+	// 3. External symbols (with duplicate StdSym exclusion)
 	var compactToProg []int
+	var extSymPrior []uint32
 	if hasExt {
-		nExt := int(getU32Small(d, m))
+		nExt := int(getU32Ctx(d, m, intCtxSmall, 0xFFFFFFFF)) + 1
+		extSymPrior = make([]uint32, nExt)
+		var usedExt [stdSymCount]bool
 		for k := 0; k < nExt; k++ {
-			name := getSymName(d, m)
+			name, prior := getSymNameExcl(d, m, &usedExt)
 			sidx := prog.GetOrAddSym(name)
 			compactToProg = append(compactToProg, sidx)
+			extSymPrior[k] = prior
 		}
 	}
+	numExt := len(compactToProg)
 
-	// 4. Instruction count
-	nins := int(getU32Small(d, m))
-
-	// 5. Global symbols
+	// 4. Global symbols (names & non-.text values upfront; .text InsnIdx after visEOF)
 	if mainAt0 {
 		sidx := prog.GetOrAddSym("main")
 		prog.Syms[sidx].IsDefined = true
@@ -308,10 +107,11 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 		prog.Syms[sidx].InsnIdx = 0
 		compactToProg = append(compactToProg, sidx)
 	}
+	var extraTextGlobs []int
 	if hasExtraGlobs {
-		nExtra := int(getU32Small(d, m))
+		nExtra := int(getU32Ctx(d, m, intCtxSmall, 0xFFFFFFFF)) + 1
 		for k := 0; k < nExtra; k++ {
-			name := getSymName(d, m)
+			name, _ := getSymNameExcl(d, m, nil)
 			sec := ir.SectionID(d.getUniform(4) + 1)
 			isHidden := d.getBit(200)
 			sidx := prog.GetOrAddSym(name)
@@ -320,16 +120,15 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			prog.Syms[sidx].IsHidden = isHidden
 			prog.Syms[sidx].Section = sec
 			if sec == ir.SecText {
-				prog.Syms[sidx].InsnIdx = int(d.getUniform(uint32(nins + 1)))
+				extraTextGlobs = append(extraTextGlobs, sidx)
 			} else {
-				prog.Syms[sidx].Value = getU32Small(d, m)
+				prog.Syms[sidx].Value = getU32Ctx(d, m, intCtxLen, 0xFFFFFFFF)
 			}
 			compactToProg = append(compactToProg, sidx)
 		}
 	}
 	numCSyms := len(compactToProg)
 
-	// Helper to map an immOrReloc to a (progSymIdx, addend) pair.
 	var secAnchor [5]int
 	for i := range secAnchor {
 		secAnchor[i] = -1
@@ -368,183 +167,188 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 		return secAnchor[sec], irv.addend
 	}
 
-	// 6. Decode instruction stream
-	insns := make([]decInsn, 0, nins)
-	prevCtx := 0
-	roLen, daLen, bssLen := uint32(len(prog.Rodata)), uint32(len(prog.Data)), prog.BssSize
-	roStarts := buildRodataStarts(prog.Rodata)
-
-	nextOp := func() int {
-		op := d.getCDF(m.OpCDF[prevCtx][:])
-		prevCtx = visCtxBucket(op)
-		return op
+	makePushI32 := func(irv immOrReloc) decInsn {
+		b := []byte{0x68, 0, 0, 0, 0}
+		di := decInsn{bytes: b}
+		if irv.isReloc {
+			di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 1, ir.Reloc32, irv
+		} else {
+			binary.LittleEndian.PutUint32(b[1:5], irv.lit)
+		}
+		return di
 	}
-	nextReg := func(ctx int) int { return d.getCDF(m.RegCDF[ctx][:]) }
-	nextAlu := func() int { return d.getCDF(m.AluCDF[:]) }
-	nextCC := func() int { return d.getCDF(m.CCCDF[:]) }
+	makePushAbs := func(irv immOrReloc) decInsn {
+		b := []byte{0xFF, 0x35, 0, 0, 0, 0}
+		di := decInsn{bytes: b}
+		if irv.isReloc {
+			di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 2, ir.Reloc32, irv
+		} else {
+			binary.LittleEndian.PutUint32(b[2:6], irv.lit)
+		}
+		return di
+	}
+	makeExtCall := func(csym uint32) decInsn {
+		return decInsn{
+			bytes:     []byte{0xE8, 0xFC, 0xFF, 0xFF, 0xFF},
+			hasReloc:  true,
+			relocOff:  1,
+			relocType: ir.RelocPC32,
+			relocIRV:  immOrReloc{isReloc: true, kind: 4, symIdx: csym, addend: -4},
+		}
+	}
 
-	for len(insns) < nins {
+	// 5. Decode instruction stream until visEOF
+	insns := make([]decInsn, 0, 64)
+	cs := newCodecState(m, nil, numExt, numCSyms, prog.Rodata, prog.Data, prog.BssSize, extSymPrior)
+
+	for {
 		i := len(insns)
-		op := nextOp()
+		oldLen := i
+		op := cs.getOp(d, i)
+		if op == visEOF {
+			break
+		}
 		switch op {
 		case visPrologue:
+			cs.callStack = 0
 			insns = append(insns,
 				decInsn{bytes: []byte{0x55}},
 				decInsn{bytes: []byte{0x89, 0xE5}},
 			)
 		case visEpilogue:
+			cs.clearShadowStack()
 			insns = append(insns,
 				decInsn{bytes: []byte{0xC9}},
 				decInsn{bytes: []byte{0xC3}},
 			)
 		case visRetZero:
+			cs.clearShadowStack()
 			insns = append(insns,
 				decInsn{bytes: []byte{0x31, 0xC0}},
 				decInsn{bytes: []byte{0xC3}},
 			)
 		case visLeaveRetZero:
+			cs.clearShadowStack()
 			insns = append(insns,
 				decInsn{bytes: []byte{0x31, 0xC0}},
 				decInsn{bytes: []byte{0xC9}},
 				decInsn{bytes: []byte{0xC3}},
 			)
-		case visExitSysXor:
+		case visPopRetZero:
+			r := cs.getPopReg(d)
+			cs.clearShadowStack()
 			insns = append(insns,
-				decInsn{bytes: []byte{0xB8, 0x01, 0x00, 0x00, 0x00}},
-				decInsn{bytes: []byte{0x31, 0xDB}},
-				decInsn{bytes: []byte{0xCD, 0x80}},
+				decInsn{bytes: []byte{byte(0x58 + r)}},
+				decInsn{bytes: []byte{0x31, 0xC0}},
+				decInsn{bytes: []byte{0xC3}},
 			)
-		case visExitSysMov:
-			insns = append(insns,
-				decInsn{bytes: []byte{0xB8, 0x01, 0x00, 0x00, 0x00}},
-				decInsn{bytes: []byte{0xBB, 0x00, 0x00, 0x00, 0x00}},
-				decInsn{bytes: []byte{0xCD, 0x80}},
-			)
-		case visCallCleanup:
-			isExt := d.getBit(3600)
-			if isExt {
-				var csym uint32
-				if numCSyms > 1 {
-					csym = d.getUniform(uint32(numCSyms))
-				}
-				d8 := getStackDisp8(d, m)
+		case visPushCalleeSave:
+			if cs.getSubBit(d, 0) {
+				cs.pushShadowReg(3)
+				cs.pushShadowReg(6)
+				cs.pushShadowReg(7)
 				insns = append(insns,
-					decInsn{
-						bytes:     []byte{0xE8, 0xFC, 0xFF, 0xFF, 0xFF},
-						hasReloc:  true,
-						relocOff:  1,
-						relocType: ir.RelocPC32,
-						relocIRV:  immOrReloc{isReloc: true, kind: 4, symIdx: csym, addend: -4},
-					},
+					decInsn{bytes: []byte{0x53}},
+					decInsn{bytes: []byte{0x56}},
+					decInsn{bytes: []byte{0x57}},
+				)
+			} else {
+				cs.pushShadowReg(6)
+				cs.pushShadowReg(7)
+				insns = append(insns,
+					decInsn{bytes: []byte{0x56}},
+					decInsn{bytes: []byte{0x57}},
+				)
+			}
+		case visExitSys:
+			isXor := cs.getSubBit(d, 1)
+			cs.clearShadowStack()
+			if isXor {
+				insns = append(insns,
+					decInsn{bytes: []byte{0xB8, 0x01, 0x00, 0x00, 0x00}},
+					decInsn{bytes: []byte{0x31, 0xDB}},
+					decInsn{bytes: []byte{0xCD, 0x80}},
+				)
+			} else {
+				insns = append(insns,
+					decInsn{bytes: []byte{0xB8, 0x01, 0x00, 0x00, 0x00}},
+					decInsn{bytes: []byte{0xBB, 0x00, 0x00, 0x00, 0x00}},
+					decInsn{bytes: []byte{0xCD, 0x80}},
+				)
+			}
+		case visCallCleanup:
+			if cs.getSubBit(d, 2) {
+				csym := cs.getCallSym(d)
+				d8 := cs.getCallCleanupAdj(d, 0)
+				insns = append(insns,
+					makeExtCall(csym),
 					decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}},
 				)
 			} else {
-				delta := getDelta(d, m)
-				d8 := getStackDisp8(d, m)
+				tgt := cs.getBranchTarget(d, 3, i)
+				d8 := cs.getCallCleanupAdj(d, 0)
 				insns = append(insns,
-					decInsn{brKind: decBrCall, brTarget: i + int(delta)},
+					decInsn{brKind: decBrCall, brTarget: tgt},
 					decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}},
 				)
 			}
 		case visRet:
+			cs.clearShadowStack()
 			insns = append(insns, decInsn{bytes: []byte{0xC3}})
-		case visLeave:
-			insns = append(insns, decInsn{bytes: []byte{0xC9}})
-		case visCltd:
-			insns = append(insns, decInsn{bytes: []byte{0x99}})
 		case visInt80:
+			cs.callStack = 0
 			insns = append(insns, decInsn{bytes: []byte{0xCD, 0x80}})
 		case visPushR:
-			r := nextReg(0)
+			r := cs.getReg(d, regCtxPushPop)
+			cs.pushShadowReg(r)
+			cs.addCallStack(4)
 			insns = append(insns, decInsn{bytes: []byte{byte(0x50 + r)}})
 		case visPopR:
-			r := nextReg(0)
+			r := cs.getPopReg(d)
+			cs.addCallStack(-4)
 			insns = append(insns, decInsn{bytes: []byte{byte(0x58 + r)}})
 		case visIncDecR:
-			isDec := d.getBit(1400)
-			r := nextReg(0)
+			isDec := cs.getSubBit(d, 6)
+			r := cs.getReg(d, regCtxIncDec)
 			base := byte(0x40)
 			if isDec {
 				base = 0x48
 			}
 			insns = append(insns, decInsn{bytes: []byte{base + byte(r)}})
 		case visPushI8:
-			v := int8(getS32(d, m))
+			v := cs.getImm8(d)
+			cs.addCallStack(4)
 			insns = append(insns, decInsn{bytes: []byte{0x6A, byte(v)}})
 		case visPushI32:
-			irv := getImmOrReloc(d, m, 3800, numCSyms, roLen, daLen, bssLen, roStarts)
-			b := []byte{0x68, 0, 0, 0, 0}
-			di := decInsn{bytes: b}
-			if irv.isReloc {
-				di.hasReloc = true
-				di.relocOff = 1
-				di.relocType = ir.Reloc32
-				di.relocIRV = irv
-			} else {
-				binary.LittleEndian.PutUint32(b[1:5], irv.lit)
-			}
-			insns = append(insns, di)
-		case visPushEbp:
-			d8 := getStackDisp8(d, m)
-			insns = append(insns, decInsn{bytes: []byte{0xFF, 0x75, byte(d8)}})
+			irv := cs.getImmOrReloc(d, 3800)
+			cs.addCallStack(4)
+			insns = append(insns, makePushI32(irv))
 		case visPushAbs:
-			irv := getImmOrReloc(d, m, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-			b := []byte{0xFF, 0x35, 0, 0, 0, 0}
-			di := decInsn{bytes: b}
-			if irv.isReloc {
-				di.hasReloc = true
-				di.relocOff = 2
-				di.relocType = ir.Reloc32
-				di.relocIRV = irv
-			} else {
-				binary.LittleEndian.PutUint32(b[2:6], irv.lit)
-			}
-			insns = append(insns, di)
+			irv := cs.getImmOrReloc(d, 3950)
+			cs.addCallStack(4)
+			insns = append(insns, makePushAbs(irv))
 		case visMovI32R:
-			r := nextReg(1)
-			irv := getImmOrReloc(d, m, 1600, numCSyms, roLen, daLen, bssLen, roStarts)
+			r := cs.getReg(d, regCtxMovI32)
+			irv := cs.getImmOrReloc(d, 1600)
 			b := []byte{byte(0xB8 + r), 0, 0, 0, 0}
 			di := decInsn{bytes: b}
 			if irv.isReloc {
-				di.hasReloc = true
-				di.relocOff = 1
-				di.relocType = ir.Reloc32
-				di.relocIRV = irv
+				di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 1, ir.Reloc32, irv
 			} else {
 				binary.LittleEndian.PutUint32(b[1:5], irv.lit)
 			}
 			insns = append(insns, di)
 		case visMovRR:
-			r1 := nextReg(1)
-			r2 := nextReg(3)
+			r1 := cs.getReg(d, regCtxMovSrc)
+			r2 := cs.getRegPartnerDiff(d, regCtxPartner, r1)
 			insns = append(insns, decInsn{bytes: []byte{0x89, byte(0xC0 | (r1 << 3) | r2)}})
 		case visMovEbpR:
-			r := nextReg(1)
-			d8 := getStackDisp8(d, m)
+			r := cs.getReg(d, regCtxMovDst)
+			d8 := cs.getEbpDisp(d)
 			insns = append(insns, decInsn{bytes: []byte{0x8B, byte(0x45 | (r << 3)), byte(d8)}})
-		case visMovREbp:
-			r := nextReg(1)
-			d8 := getStackDisp8(d, m)
-			insns = append(insns, decInsn{bytes: []byte{0x89, byte(0x45 | (r << 3)), byte(d8)}})
-		case visMovEspR:
-			r := nextReg(1)
-			d8 := getStackDisp8(d, m)
-			if d8 == 0 {
-				insns = append(insns, decInsn{bytes: []byte{0x8B, byte(0x04 | (r << 3)), 0x24}})
-			} else {
-				insns = append(insns, decInsn{bytes: []byte{0x8B, byte(0x44 | (r << 3)), 0x24, byte(d8)}})
-			}
-		case visMovREsp:
-			r := nextReg(1)
-			d8 := getStackDisp8(d, m)
-			if d8 == 0 {
-				insns = append(insns, decInsn{bytes: []byte{0x89, byte(0x04 | (r << 3)), 0x24}})
-			} else {
-				insns = append(insns, decInsn{bytes: []byte{0x89, byte(0x44 | (r << 3)), 0x24, byte(d8)}})
-			}
 		case visMovAbsR:
-			r := nextReg(1)
-			irv := getImmOrReloc(d, m, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
+			r := cs.getReg(d, regCtxMovDst)
+			irv := cs.getImmOrReloc(d, 3950)
 			var b []byte
 			off := 1
 			if r == 0 {
@@ -555,17 +359,14 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			di := decInsn{bytes: b}
 			if irv.isReloc {
-				di.hasReloc = true
-				di.relocOff = off
-				di.relocType = ir.Reloc32
-				di.relocIRV = irv
+				di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, off, ir.Reloc32, irv
 			} else {
 				binary.LittleEndian.PutUint32(b[off:off+4], irv.lit)
 			}
 			insns = append(insns, di)
 		case visMovRAbs:
-			r := nextReg(1)
-			irv := getImmOrReloc(d, m, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
+			r := cs.getReg(d, regCtxMovSrc)
+			irv := cs.getImmOrReloc(d, 3950)
 			var b []byte
 			off := 1
 			if r == 0 {
@@ -576,35 +377,50 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			di := decInsn{bytes: b}
 			if irv.isReloc {
-				di.hasReloc = true
-				di.relocOff = off
-				di.relocType = ir.Reloc32
-				di.relocIRV = irv
+				di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, off, ir.Reloc32, irv
 			} else {
 				binary.LittleEndian.PutUint32(b[off:off+4], irv.lit)
 			}
 			insns = append(insns, di)
 		case visZeroReg:
-			r := nextReg(2)
+			r := cs.getReg(d, regCtxZeroTest)
 			insns = append(insns, decInsn{bytes: []byte{0x31, byte(0xC0 | (r << 3) | r)}})
-		case visTestSelf:
-			r := nextReg(2)
-			insns = append(insns, decInsn{bytes: []byte{0x85, byte(0xC0 | (r << 3) | r)}})
+		case visTestRR:
+			if !cs.getSubBit(d, 7) {
+				r1 := cs.getReg(d, regCtxZeroTest)
+				r2 := cs.getRegPartner(d, regCtxPartner, -1)
+				insns = append(insns, decInsn{bytes: []byte{0x85, byte(0xC0 | (r1 << 3) | r2)}})
+			} else {
+				r := cs.getReg(d, regCtxAluDst)
+				imm := uint32(cs.getImm32(d))
+				var b []byte
+				if r == 0 {
+					b = []byte{0xA9, 0, 0, 0, 0}
+					binary.LittleEndian.PutUint32(b[1:5], imm)
+				} else {
+					b = []byte{0xF7, byte(0xC0 | r), 0, 0, 0, 0}
+					binary.LittleEndian.PutUint32(b[2:6], imm)
+				}
+				insns = append(insns, decInsn{bytes: b})
+			}
 		case visSubEspI8:
-			d8 := getStackDisp8(d, m)
+			d8 := cs.getEspAdj(d)
+			if d8 > 0 {
+				cs.addCallStack(int(d8))
+			}
 			insns = append(insns, decInsn{bytes: []byte{0x83, 0xEC, byte(d8)}})
 		case visAddEspI8:
-			d8 := getStackDisp8(d, m)
+			d8 := cs.getCallCleanupAdj(d, 0)
 			insns = append(insns, decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}})
 		case visAluI8R:
-			alu := nextAlu()
-			r := nextReg(2)
-			v := int8(getS32(d, m))
+			alu := cs.getAlu(d, 0)
+			r := cs.getReg(d, regCtxAluDst)
+			v := cs.getImm8(d)
 			insns = append(insns, decInsn{bytes: []byte{0x83, byte(0xC0 | (alu << 3) | r), byte(v)}})
 		case visAluI32R:
-			alu := nextAlu()
-			r := nextReg(2)
-			irv := getImmOrReloc(d, m, 600, numCSyms, roLen, daLen, bssLen, roStarts)
+			alu := cs.getAlu(d, 1)
+			r := cs.getReg(d, regCtxAluDst)
+			irv := cs.getImmOrReloc(d, 600)
 			var b []byte
 			off := 1
 			if r == 0 {
@@ -615,82 +431,76 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			di := decInsn{bytes: b}
 			if irv.isReloc {
-				di.hasReloc = true
-				di.relocOff = off
-				di.relocType = ir.Reloc32
-				di.relocIRV = irv
+				di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, off, ir.Reloc32, irv
 			} else {
 				binary.LittleEndian.PutUint32(b[off:off+4], irv.lit)
 			}
 			insns = append(insns, di)
 		case visAluRR:
-			alu := nextAlu()
-			r1 := nextReg(2)
-			r2 := nextReg(3)
+			alu := cs.getAlu(d, 2)
+			r1 := cs.getReg(d, regCtxAluDst)
+			excl := -1
+			if alu == 6 {
+				excl = r1
+			}
+			r2 := cs.getRegPartner(d, regCtxPartner, excl)
 			insns = append(insns, decInsn{bytes: []byte{byte(alu*8 + 1), byte(0xC0 | (r1 << 3) | r2)}})
 		case visAluAbsR:
-			alu := nextAlu()
-			r := nextReg(2)
-			irv := getImmOrReloc(d, m, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
+			alu := cs.getAlu(d, 2)
+			r := cs.getReg(d, regCtxAluDst)
+			irv := cs.getImmOrReloc(d, 3950)
 			b := []byte{byte(alu*8 + 3), byte(0x05 | (r << 3)), 0, 0, 0, 0}
 			di := decInsn{bytes: b}
 			if irv.isReloc {
-				di.hasReloc = true
-				di.relocOff = 2
-				di.relocType = ir.Reloc32
-				di.relocIRV = irv
+				di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 2, ir.Reloc32, irv
 			} else {
 				binary.LittleEndian.PutUint32(b[2:6], irv.lit)
 			}
 			insns = append(insns, di)
 		case visUnaryShiftR:
-			isShift := d.getBit(2048)
-			if !isShift {
-				ext := int(d.getUniform(6)) + 2
-				r := nextReg(2)
+			if !cs.getSubBit(d, 8) {
+				ext := d.getCDF(m.UnaryRegCDF[:]) + 2
+				r := cs.getReg(d, regCtxAluDst)
 				insns = append(insns, decInsn{bytes: []byte{0xF7, byte(0xC0 | (ext << 3) | r)}})
 			} else {
-				ext := int(d.getUniform(8))
-				r := nextReg(2)
-				cnt := getU32Small(d, m)
-				if cnt == 1 {
-					insns = append(insns, decInsn{bytes: []byte{0xD1, byte(0xC0 | (ext << 3) | r)}})
+				ext := d.getCDF(m.ShiftOpCDF[:])
+				r := cs.getReg(d, regCtxAluDst)
+				if cs.getSubBit(d, 9) {
+					insns = append(insns, decInsn{bytes: []byte{0xD3, byte(0xC0 | (ext << 3) | r)}})
 				} else {
-					insns = append(insns, decInsn{bytes: []byte{0xC1, byte(0xC0 | (ext << 3) | r), byte(cnt)}})
+					cnt := getU32Ctx(d, m, intCtxSmall, 255)
+					if cnt == 1 {
+						insns = append(insns, decInsn{bytes: []byte{0xD1, byte(0xC0 | (ext << 3) | r)}})
+					} else {
+						insns = append(insns, decInsn{bytes: []byte{0xC1, byte(0xC0 | (ext << 3) | r), byte(cnt)}})
+					}
 				}
 			}
 		case visCall:
-			isExt := d.getBit(3600)
-			if isExt {
-				var csym uint32
-				if numCSyms > 1 {
-					csym = d.getUniform(uint32(numCSyms))
-				}
-				insns = append(insns, decInsn{
-					bytes:     []byte{0xE8, 0xFC, 0xFF, 0xFF, 0xFF},
-					hasReloc:  true,
-					relocOff:  1,
-					relocType: ir.RelocPC32,
-					relocIRV:  immOrReloc{isReloc: true, kind: 4, symIdx: csym, addend: -4},
-				})
+			if cs.getSubBit(d, 3) {
+				csym := cs.getCallSym(d)
+				insns = append(insns, makeExtCall(csym))
 			} else {
-				delta := getDelta(d, m)
-				insns = append(insns, decInsn{brKind: decBrCall, brTarget: i + int(delta)})
+				tgt := cs.getBranchTarget(d, 3, i)
+				insns = append(insns, decInsn{brKind: decBrCall, brTarget: tgt})
 			}
 		case visJmp:
-			delta := getDelta(d, m)
-			insns = append(insns, decInsn{brKind: decBrJmp, brTarget: i + int(delta)})
+			tgt := cs.getBranchTarget(d, 0, i)
+			cs.callStack = 0
+			insns = append(insns, decInsn{brKind: decBrJmp, brTarget: tgt})
 		case visJcc:
-			cc := uint8(nextCC())
-			delta := getDelta(d, m)
-			insns = append(insns, decInsn{brKind: decBrJcc, brSub: cc, brTarget: i + int(delta)})
+			cc := uint8(cs.getCC(d, 2))
+			tgt := cs.getBranchTarget(d, 1, i)
+			cs.callStack = 0
+			insns = append(insns, decInsn{brKind: decBrJcc, brSub: cc, brTarget: tgt})
 		case visLoop:
 			sub := uint8(d.getUniform(4))
-			delta := getDelta(d, m)
-			insns = append(insns, decInsn{brKind: decBrLoop, brSub: sub, brTarget: i + int(delta)})
+			tgt := cs.getBranchTarget(d, 2, i)
+			cs.callStack = 0
+			insns = append(insns, decInsn{brKind: decBrLoop, brSub: sub, brTarget: tgt})
 		case visMovMemR:
-			r := nextReg(1)
-			mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+			r := cs.getReg(d, regCtxMovDst)
+			mo := cs.getMemOp(d, 0)
 			b := []byte{0x8B}
 			hasR, roff, irv := emitMemOpBytes(&b, r, mo)
 			di := decInsn{bytes: b}
@@ -699,8 +509,8 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			insns = append(insns, di)
 		case visMovRMem:
-			r := nextReg(1)
-			mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+			r := cs.getReg(d, regCtxMovSrc)
+			mo := cs.getMemOp(d, 0)
 			b := []byte{0x89}
 			hasR, roff, irv := emitMemOpBytes(&b, r, mo)
 			di := decInsn{bytes: b}
@@ -709,8 +519,8 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			insns = append(insns, di)
 		case visMovI32Mem:
-			mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
-			immIRV := getImmOrReloc(d, m, 600, numCSyms, roLen, daLen, bssLen, roStarts)
+			mo := cs.getMemOp(d, 0)
+			immIRV := cs.getImmOrReloc(d, 600)
 			b := []byte{0xC7}
 			hasR, roff, dispIRV := emitMemOpBytes(&b, 0, mo)
 			immOff := len(b)
@@ -727,9 +537,14 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			insns = append(insns, di)
 		case visAluIMem:
-			alu := nextAlu()
-			isImm8 := d.getBit(2048)
-			mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+			isImm8 := cs.getSubBit(d, 10)
+			var alu int
+			if isImm8 {
+				alu = cs.getAlu(d, 0)
+			} else {
+				alu = cs.getAlu(d, 1)
+			}
+			mo := cs.getMemOp(d, 1)
 			opByte := byte(0x81)
 			if isImm8 {
 				opByte = 0x83
@@ -738,13 +553,13 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			hasR, roff, dispIRV := emitMemOpBytes(&b, alu, mo)
 			di := decInsn{}
 			if isImm8 {
-				v := int8(getS32(d, m))
+				v := cs.getImm8(d)
 				b = append(b, byte(v))
 				if hasR {
 					di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 1+roff, ir.Reloc32, dispIRV
 				}
 			} else {
-				immIRV := getImmOrReloc(d, m, 600, numCSyms, roLen, daLen, bssLen, roStarts)
+				immIRV := cs.getImmOrReloc(d, 600)
 				immOff := len(b)
 				if immIRV.isReloc {
 					b = binary.LittleEndian.AppendUint32(b, 0)
@@ -759,20 +574,40 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			di.bytes = b
 			insns = append(insns, di)
-		case visAluMemR:
-			alu := nextAlu()
-			r := nextReg(2)
-			mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
-			b := []byte{byte(alu*8 + 3)}
+		case visAluMem:
+			memToReg := cs.getSubBit(d, 11)
+			alu := cs.getAlu(d, 2)
+			r := cs.getReg(d, regCtxAluDst)
+			mo := cs.getMemOp(d, 1)
+			opByte := byte(alu*8 + 1)
+			if memToReg {
+				opByte = byte(alu*8 + 3)
+			}
+			b := []byte{opByte}
 			hasR, roff, irv := emitMemOpBytes(&b, r, mo)
 			di := decInsn{bytes: b}
 			if hasR {
 				di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 1+roff, ir.Reloc32, irv
 			}
 			insns = append(insns, di)
+		case visUnaryMem:
+			uid := d.getCDF(m.UnaryMemCDF[:])
+			mo := cs.getMemOp(d, 3)
+			b := []byte{unaryMemTbl[uid][0]}
+			hasR, roff, irv := emitMemOpBytes(&b, int(unaryMemTbl[uid][1]), mo)
+			di := decInsn{bytes: b}
+			if hasR {
+				di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 1+roff, ir.Reloc32, irv
+			}
+			if uid == 8 {
+				cs.addCallStack(4)
+			} else if uid == 9 {
+				cs.addCallStack(-4)
+			}
+			insns = append(insns, di)
 		case visLeaMemR:
-			r := nextReg(1)
-			mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+			r := cs.getReg(d, regCtxMovDst)
+			mo := cs.getMemOp(d, 2)
 			b := []byte{0x8D}
 			hasR, roff, irv := emitMemOpBytes(&b, r, mo)
 			di := decInsn{bytes: b}
@@ -781,8 +616,8 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			insns = append(insns, di)
 		case visX87Mem:
-			xid := d.getUniform(5)
-			mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+			xid := d.getCDF(m.X87CDF[:])
+			mo := cs.getMemOp(d, 3)
 			b := []byte{x87Tbl[xid][0]}
 			hasR, roff, irv := emitMemOpBytes(&b, int(x87Tbl[xid][1]), mo)
 			di := decInsn{bytes: b}
@@ -791,9 +626,9 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			}
 			insns = append(insns, di)
 		case visSSEOp:
-			sid := d.getUniform(uint32(len(sseTbl)))
-			isReg := d.getBit(2048)
-			regF := int(d.getUniform(8))
+			sid := d.getCDF(m.SSECDF[:])
+			isReg := cs.getSubBit(d, 12)
+			regF := cs.getXmmReg(d)
 			var b []byte
 			if sseTbl[sid][0] != 0 {
 				b = append(b, sseTbl[sid][0])
@@ -802,10 +637,10 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			modrmP := len(b)
 			di := decInsn{}
 			if isReg {
-				rm := int(d.getUniform(8))
+				rm := cs.getXmmReg(d)
 				b = append(b, byte(0xC0|(regF<<3)|rm))
 			} else {
-				mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+				mo := cs.getMemOp(d, 3)
 				hasR, roff, irv := emitMemOpBytes(&b, regF, mo)
 				if hasR {
 					di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, modrmP+roff, ir.Reloc32, irv
@@ -814,102 +649,148 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			di.bytes = b
 			insns = append(insns, di)
 		case visPrologSub:
-			d8 := getStackDisp8(d, m)
+			d8 := cs.getEspAdj(d)
+			cs.callStack = 0
 			insns = append(insns,
 				decInsn{bytes: []byte{0x55}},
 				decInsn{bytes: []byte{0x89, 0xE5}},
 				decInsn{bytes: []byte{0x83, 0xEC, byte(d8)}},
 			)
 		case visPushI32CallCleanup:
-			irv := getImmOrReloc(d, m, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-			var csym uint32
-			if numCSyms > 1 {
-				csym = d.getUniform(uint32(numCSyms))
-			}
-			d8 := getStackDisp8(d, m)
-			b := []byte{0x68, 0, 0, 0, 0}
-			di0 := decInsn{bytes: b}
-			if irv.isReloc {
-				di0.hasReloc, di0.relocOff, di0.relocType, di0.relocIRV = true, 1, ir.Reloc32, irv
-			} else {
-				binary.LittleEndian.PutUint32(b[1:5], irv.lit)
-			}
+			irv := cs.getImmOrReloc(d, 3900)
+			csym := cs.getCallSym(d)
+			d8 := cs.getCallCleanupAdj(d, 4)
 			insns = append(insns,
-				di0,
-				decInsn{
-					bytes:     []byte{0xE8, 0xFC, 0xFF, 0xFF, 0xFF},
-					hasReloc:  true,
-					relocOff:  1,
-					relocType: ir.RelocPC32,
-					relocIRV:  immOrReloc{isReloc: true, kind: 4, symIdx: csym, addend: -4},
-				},
+				makePushI32(irv),
+				makeExtCall(csym),
 				decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}},
 			)
 		case visPushI32Call:
-			irv := getImmOrReloc(d, m, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-			var csym uint32
-			if numCSyms > 1 {
-				csym = d.getUniform(uint32(numCSyms))
+			irv := cs.getImmOrReloc(d, 3900)
+			csym := cs.getCallSym(d)
+			cs.addCallStack(4)
+			insns = append(insns,
+				makePushI32(irv),
+				makeExtCall(csym),
+			)
+		case visPushRPushI32CallCleanup:
+			r := cs.getReg(d, regCtxPushPop)
+			irv := cs.getImmOrReloc(d, 3900)
+			csym := cs.getCallSym(d)
+			d8 := cs.getCallCleanupAdj(d, 8)
+			insns = append(insns,
+				decInsn{bytes: []byte{byte(0x50 + r)}},
+				makePushI32(irv),
+				makeExtCall(csym),
+				decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}},
+			)
+		case visPushRPushI32Call:
+			r := cs.getReg(d, regCtxPushPop)
+			irv := cs.getImmOrReloc(d, 3900)
+			csym := cs.getCallSym(d)
+			cs.addCallStack(8)
+			insns = append(insns,
+				decInsn{bytes: []byte{byte(0x50 + r)}},
+				makePushI32(irv),
+				makeExtCall(csym),
+			)
+		case visPush2I32CallCleanup:
+			irv0 := cs.getImmOrReloc(d, 3900)
+			irv1 := cs.getImmOrReloc(d, 3900)
+			csym := cs.getCallSym(d)
+			d8 := cs.getCallCleanupAdj(d, 8)
+			insns = append(insns,
+				makePushI32(irv0),
+				makePushI32(irv1),
+				makeExtCall(csym),
+				decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}},
+			)
+		case visPushAbsPushI32CallCleanup:
+			irv0 := cs.getImmOrReloc(d, 3950)
+			irv1 := cs.getImmOrReloc(d, 3900)
+			csym := cs.getCallSym(d)
+			d8 := cs.getCallCleanupAdj(d, 8)
+			insns = append(insns,
+				makePushAbs(irv0),
+				makePushI32(irv1),
+				makeExtCall(csym),
+				decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}},
+			)
+		case visCmpI8RJcc:
+			r := cs.getReg(d, regCtxAluDst)
+			v := cs.getImm8(d)
+			cc := uint8(cs.getCC(d, 1))
+			tgt := cs.getBranchTarget(d, 1, i+1)
+			cs.callStack = 0
+			insns = append(insns,
+				decInsn{bytes: []byte{0x83, byte(0xF8 | r), byte(v)}},
+				decInsn{brKind: decBrJcc, brSub: cc, brTarget: tgt},
+			)
+		case visCmpRRJcc:
+			r1 := cs.getReg(d, regCtxAluDst)
+			r2 := cs.getRegPartnerDiff(d, regCtxPartner, r1)
+			cc := uint8(cs.getCC(d, 1))
+			tgt := cs.getBranchTarget(d, 1, i+1)
+			cs.callStack = 0
+			insns = append(insns,
+				decInsn{bytes: []byte{0x39, byte(0xC0 | (r1 << 3) | r2)}},
+				decInsn{brKind: decBrJcc, brSub: cc, brTarget: tgt},
+			)
+		case visCmpMemRJcc:
+			opB := byte(0x39)
+			if cs.getSubBit(d, 4) {
+				opB = 0x3B
 			}
-			b := []byte{0x68, 0, 0, 0, 0}
+			r := cs.getReg(d, regCtxAluDst)
+			mo := cs.getMemOp(d, 1)
+			cc := uint8(cs.getCC(d, 1))
+			tgt := cs.getBranchTarget(d, 1, i+1)
+			cs.callStack = 0
+			b := []byte{opB}
+			hasR, roff, irv := emitMemOpBytes(&b, r, mo)
 			di0 := decInsn{bytes: b}
-			if irv.isReloc {
-				di0.hasReloc, di0.relocOff, di0.relocType, di0.relocIRV = true, 1, ir.Reloc32, irv
-			} else {
-				binary.LittleEndian.PutUint32(b[1:5], irv.lit)
+			if hasR {
+				di0.hasReloc, di0.relocOff, di0.relocType, di0.relocIRV = true, 1+roff, ir.Reloc32, irv
 			}
 			insns = append(insns,
 				di0,
-				decInsn{
-					bytes:     []byte{0xE8, 0xFC, 0xFF, 0xFF, 0xFF},
-					hasReloc:  true,
-					relocOff:  1,
-					relocType: ir.RelocPC32,
-					relocIRV:  immOrReloc{isReloc: true, kind: 4, symIdx: csym, addend: -4},
-				},
-			)
-		case visCmpI8RJcc:
-			r := nextReg(2)
-			v := int8(getS32(d, m))
-			cc := uint8(nextCC())
-			delta := getDelta(d, m)
-			insns = append(insns,
-				decInsn{bytes: []byte{0x83, byte(0xF8 | r), byte(v)}},
-				decInsn{brKind: decBrJcc, brSub: cc, brTarget: (i + 1) + int(delta)},
+				decInsn{brKind: decBrJcc, brSub: cc, brTarget: tgt},
 			)
 		case visTestSelfJcc:
-			r := nextReg(2)
-			cc := uint8(nextCC())
-			delta := getDelta(d, m)
+			r := cs.getReg(d, regCtxZeroTest)
+			cc := uint8(cs.getCC(d, 0))
+			tgt := cs.getBranchTarget(d, 1, i+1)
+			cs.callStack = 0
 			insns = append(insns,
 				decInsn{bytes: []byte{0x85, byte(0xC0 | (r << 3) | r)}},
-				decInsn{brKind: decBrJcc, brSub: cc, brTarget: (i + 1) + int(delta)},
+				decInsn{brKind: decBrJcc, brSub: cc, brTarget: tgt},
 			)
 		case visIncDecJcc:
-			isDec := d.getBit(2800)
-			r := nextReg(0)
-			cc := uint8(nextCC())
-			delta := getDelta(d, m)
+			isDec := cs.getSubBit(d, 5)
+			r := cs.getReg(d, regCtxIncDec)
+			cc := uint8(cs.getCC(d, 0))
+			tgt := cs.getBranchTarget(d, 1, i+1)
+			cs.callStack = 0
 			base := byte(0x40)
 			if isDec {
 				base = 0x48
 			}
 			insns = append(insns,
 				decInsn{bytes: []byte{base + byte(r)}},
-				decInsn{brKind: decBrJcc, brSub: cc, brTarget: (i + 1) + int(delta)},
+				decInsn{brKind: decBrJcc, brSub: cc, brTarget: tgt},
 			)
 		case visMovzxSx:
-			kind := d.getUniform(4)
+			kind := d.getCDF(m.MovzxCDF[:])
 			op2 := [4]byte{0xB6, 0xB7, 0xBE, 0xBF}[kind]
-			isReg := d.getBit(1600)
-			r := nextReg(1)
+			isReg := cs.getSubBit(d, 13)
+			r := cs.getReg(d, regCtxMovDst)
 			b := []byte{0x0F, op2}
 			di := decInsn{}
 			if isReg {
-				rm := nextReg(3)
+				rm := cs.getRegNoUpdate(d, regCtxPartner, -1)
 				b = append(b, byte(0xC0|(r<<3)|rm))
 			} else {
-				mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+				mo := cs.getMemOp(d, 2)
 				hasR, roff, irv := emitMemOpBytes(&b, r, mo)
 				if hasR {
 					di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 2+roff, ir.Reloc32, irv
@@ -918,18 +799,18 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 			di.bytes = b
 			insns = append(insns, di)
 		case visImul:
-			kind := d.getUniform(3)
+			kind := d.getCDF(m.ImulCDF[:])
 			switch kind {
 			case 0:
 				isReg := d.getBit(2048)
-				r := nextReg(2)
+				r := cs.getReg(d, regCtxAluDst)
 				b := []byte{0x0F, 0xAF}
 				di := decInsn{}
 				if isReg {
-					rm := nextReg(3)
+					rm := cs.getRegPartner(d, regCtxPartner, -1)
 					b = append(b, byte(0xC0|(r<<3)|rm))
 				} else {
-					mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+					mo := cs.getMemOp(d, 3)
 					hasR, roff, irv := emitMemOpBytes(&b, r, mo)
 					if hasR {
 						di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 2+roff, ir.Reloc32, irv
@@ -938,32 +819,32 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 				di.bytes = b
 				insns = append(insns, di)
 			case 1:
-				r := nextReg(2)
-				rm := nextReg(3)
-				v := int8(getS32(d, m))
+				r := cs.getReg(d, regCtxAluDst)
+				rm := cs.getRegPartner(d, regCtxPartner, -1)
+				v := cs.getImm8(d)
 				insns = append(insns, decInsn{bytes: []byte{0x6B, byte(0xC0 | (r << 3) | rm), byte(v)}})
 			case 2:
-				r := nextReg(2)
-				rm := nextReg(3)
-				v := uint32(getS32(d, m))
+				r := cs.getReg(d, regCtxAluDst)
+				rm := cs.getRegPartner(d, regCtxPartner, -1)
+				v := uint32(cs.getImm32(d))
 				b := []byte{0x69, byte(0xC0 | (r << 3) | rm), 0, 0, 0, 0}
 				binary.LittleEndian.PutUint32(b[2:6], v)
 				insns = append(insns, decInsn{bytes: b})
 			}
 		case visByteOp:
-			kind := d.getUniform(6)
+			kind := d.getCDF(m.ByteOpCDF[:])
 			switch kind {
 			case 0:
-				r := nextReg(1)
-				v := int8(getS32(d, m))
+				r := cs.getReg(d, regCtxByte)
+				v := cs.getImm8(d)
 				insns = append(insns, decInsn{bytes: []byte{byte(0xB0 + r), byte(v)}})
 			case 1:
-				r1 := nextReg(1)
-				r2 := nextReg(3)
+				r1 := cs.getReg(d, regCtxByte)
+				r2 := cs.getRegPartner(d, regCtxByte, -1)
 				insns = append(insns, decInsn{bytes: []byte{0x88, byte(0xC0 | (r1 << 3) | r2)}})
 			case 2, 3:
-				r := nextReg(1)
-				mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+				r := cs.getReg(d, regCtxByte)
+				mo := cs.getMemOp(d, 2)
 				opByte := byte(0x88)
 				if kind == 3 {
 					opByte = 0x8A
@@ -976,8 +857,8 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 				}
 				insns = append(insns, di)
 			case 4:
-				mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
-				v := int8(getS32(d, m))
+				mo := cs.getMemOp(d, 2)
+				v := cs.getImm8(d)
 				b := []byte{0xC6}
 				hasR, roff, irv := emitMemOpBytes(&b, 0, mo)
 				b = append(b, byte(v))
@@ -987,19 +868,18 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 				}
 				insns = append(insns, di)
 			case 5:
-				alu := nextAlu()
-				isReg := d.getBit(2048)
-				if isReg {
-					r := nextReg(2)
-					v := int8(getS32(d, m))
+				alu := cs.getAlu(d, 0)
+				if d.getBit(2048) {
+					r := cs.getReg(d, regCtxByte)
+					v := cs.getImm8(d)
 					if r == 0 {
 						insns = append(insns, decInsn{bytes: []byte{byte(alu*8 + 4), byte(v)}})
 					} else {
 						insns = append(insns, decInsn{bytes: []byte{0x80, byte(0xC0 | (alu << 3) | r), byte(v)}})
 					}
 				} else {
-					mo := getMemOp(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
-					v := int8(getS32(d, m))
+					mo := cs.getMemOp(d, 2)
+					v := cs.getImm8(d)
 					b := []byte{0x80}
 					hasR, roff, irv := emitMemOpBytes(&b, alu, mo)
 					b = append(b, byte(v))
@@ -1011,77 +891,105 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 				}
 			}
 		case visMiscShort:
-			kind := d.getUniform(4)
+			kind := d.getCDF(m.MiscCDF[:])
 			switch kind {
 			case 0:
-				r := nextReg(1)
+				r := cs.getRegCore(d, regCtxMovDst, 0, true, true)
 				insns = append(insns, decInsn{bytes: []byte{byte(0x90 + r)}})
 			case 1:
-				cc := nextCC()
-				r := nextReg(1)
+				cc := cs.getCC(d, 2)
+				r := cs.getReg(d, regCtxByte)
 				insns = append(insns, decInsn{bytes: []byte{0x0F, byte(0x90 + cc), byte(0xC0 | r)}})
 			case 2:
-				mid := d.getUniform(uint32(len(misc1ByteTbl)))
+				mid := d.getCDF(m.Misc1ByteCDF[:])
+				if misc1ByteTbl[mid] == 0xC9 {
+					cs.clearShadowStack()
+				}
 				insns = append(insns, decInsn{bytes: []byte{misc1ByteTbl[mid]}})
 			case 3:
-				mid := d.getUniform(10)
+				var w [10]uint32
+				for k := 0; k < 10; k++ {
+					w[k] = uint32(m.Misc1ByteCDF[k+1] - m.Misc1ByteCDF[k])
+				}
+				mid := d.getWeights(w[:])
 				insns = append(insns, decInsn{bytes: []byte{0xF3, misc1ByteTbl[mid]}})
 			}
-		case visPushRPushI32CallCleanup:
-			r := nextReg(0)
-			irv := getImmOrReloc(d, m, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-			var csym uint32
-			if numCSyms > 1 {
-				csym = d.getUniform(uint32(numCSyms))
+		case visBitMisc:
+			kind := d.getCDF(m.BitMiscCDF[:])
+			switch kind {
+			case 0:
+				r1 := cs.getReg(d, regCtxMovDst)
+				r2 := cs.getRegPartnerDiff(d, regCtxPartner, r1)
+				insns = append(insns, decInsn{bytes: []byte{0x87, byte(0xC0 | (r1 << 3) | r2)}})
+			case 1:
+				op2 := byte(0xBC)
+				if d.getBit(2048) {
+					op2 = 0xBD
+				}
+				isReg := d.getBit(2800)
+				r := cs.getReg(d, regCtxAluDst)
+				b := []byte{0x0F, op2}
+				di := decInsn{}
+				if isReg {
+					rm := cs.getRegPartner(d, regCtxPartner, -1)
+					b = append(b, byte(0xC0|(r<<3)|rm))
+				} else {
+					mo := cs.getMemOp(d, 3)
+					hasR, roff, irv := emitMemOpBytes(&b, r, mo)
+					if hasR {
+						di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 2+roff, ir.Reloc32, irv
+					}
+				}
+				di.bytes = b
+				insns = append(insns, di)
+			case 2:
+				cc := cs.getCC(d, 2)
+				isReg := d.getBit(2400)
+				r := cs.getReg(d, regCtxMovDst)
+				b := []byte{0x0F, byte(0x40 + cc)}
+				di := decInsn{}
+				if isReg {
+					rm := cs.getRegPartner(d, regCtxPartner, -1)
+					b = append(b, byte(0xC0|(r<<3)|rm))
+				} else {
+					mo := cs.getMemOp(d, 3)
+					hasR, roff, irv := emitMemOpBytes(&b, r, mo)
+					if hasR {
+						di.hasReloc, di.relocOff, di.relocType, di.relocIRV = true, 2+roff, ir.Reloc32, irv
+					}
+				}
+				di.bytes = b
+				insns = append(insns, di)
+			case 3:
+				b0 := byte(0xD8 + d.getUniform(8))
+				b1 := byte(0xC0 + d.getUniform(64))
+				insns = append(insns, decInsn{bytes: []byte{b0, b1}})
+			case 4:
+				sub := d.getUniform(4)
+				op2 := byte(0xA3 + sub*8)
+				r1 := cs.getReg(d, regCtxAluDst)
+				r2 := cs.getRegPartner(d, regCtxPartner, -1)
+				insns = append(insns, decInsn{bytes: []byte{0x0F, op2, byte(0xC0 | (r1 << 3) | r2)}})
 			}
-			d8 := getStackDisp8(d, m)
-			b := []byte{0x68, 0, 0, 0, 0}
-			di1 := decInsn{bytes: b}
-			if irv.isReloc {
-				di1.hasReloc, di1.relocOff, di1.relocType, di1.relocIRV = true, 1, ir.Reloc32, irv
-			} else {
-				binary.LittleEndian.PutUint32(b[1:5], irv.lit)
-			}
-			insns = append(insns,
-				decInsn{bytes: []byte{byte(0x50 + r)}},
-				di1,
-				decInsn{
-					bytes:     []byte{0xE8, 0xFC, 0xFF, 0xFF, 0xFF},
-					hasReloc:  true,
-					relocOff:  1,
-					relocType: ir.RelocPC32,
-					relocIRV:  immOrReloc{isReloc: true, kind: 4, symIdx: csym, addend: -4},
-				},
-				decInsn{bytes: []byte{0x83, 0xC4, byte(d8)}},
-			)
-		case visPushRPushI32Call:
-			r := nextReg(0)
-			irv := getImmOrReloc(d, m, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-			var csym uint32
-			if numCSyms > 1 {
-				csym = d.getUniform(uint32(numCSyms))
-			}
-			b := []byte{0x68, 0, 0, 0, 0}
-			di1 := decInsn{bytes: b}
-			if irv.isReloc {
-				di1.hasReloc, di1.relocOff, di1.relocType, di1.relocIRV = true, 1, ir.Reloc32, irv
-			} else {
-				binary.LittleEndian.PutUint32(b[1:5], irv.lit)
-			}
-			insns = append(insns,
-				decInsn{bytes: []byte{byte(0x50 + r)}},
-				di1,
-				decInsn{
-					bytes:     []byte{0xE8, 0xFC, 0xFF, 0xFF, 0xFF},
-					hasReloc:  true,
-					relocOff:  1,
-					relocType: ir.RelocPC32,
-					relocIRV:  immOrReloc{isReloc: true, kind: 4, symIdx: csym, addend: -4},
-				},
-			)
+		case visRepeat1:
+			mruIdx := getMRUIndex(d, len(cs.insnMRU))
+			ci := cs.insnMRU[mruIdx]
+			cs.callStack = 0
+			insns = append(insns, decInsn{
+				bytes:     append([]byte(nil), ci.bytes...),
+				hasReloc:  ci.hasReloc,
+				relocOff:  ci.relocOff,
+				relocType: ci.relocType,
+				relocIRV:  ci.relocIRV,
+			})
 		case visCopy:
-			dist := int(d.getUniform(uint32(i))) + 1
-			mlen := int(getU32Small(d, m)) + 2
+			win := i
+			if win > 1024 {
+				win = 1024
+			}
+			dist := int(getU32Bounded(d, uint32(win-1), m.DeltaClassCDF[1][:])) + 1
+			mlen := int(getU32Ctx(d, m, intCtxSmall, 22)) + 2
+			cs.callStack = 0
 			start := i - dist
 			for k := 0; k < mlen; k++ {
 				src := insns[start+k]
@@ -1089,11 +997,14 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 				if len(src.bytes) > 0 {
 					cp.bytes = append([]byte(nil), src.bytes...)
 				}
+				if src.brKind != decBrNone {
+					cp.brTarget = (i + k) + (src.brTarget - (start + k))
+				}
 				insns = append(insns, cp)
 			}
 		case visRaw:
-			blen := int(d.getUniform(15)) + 1
-			hasR := d.getBit(1200)
+			blen := d.getCDF(m.RawLenCDF[:]) + 1
+			hasR := d.getBit(800)
 			roff := -1
 			var rtype ir.RelocType
 			var irv immOrReloc
@@ -1104,7 +1015,7 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 				} else {
 					rtype = ir.Reloc32
 				}
-				irv = getRelocOnly(d, m, numCSyms, roLen, daLen, bssLen, roStarts)
+				irv = cs.getRelocOnly(d)
 			}
 			b := make([]byte, blen)
 			for k := 0; k < blen; k++ {
@@ -1121,6 +1032,18 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 		default:
 			return nil, fmt.Errorf("unknown VIS opcode %d", op)
 		}
+
+		for k := oldLen; k < len(insns); k++ {
+			if insns[k].brKind == decBrNone {
+				cs.recordCachedInsn(decInsnToCached(insns[k]))
+			}
+		}
+	}
+
+	// 6. Extra global .text symbol instruction indices
+	nins := len(insns)
+	for _, sidx := range extraTextGlobs {
+		prog.Syms[sidx].InsnIdx = int(getUniformAny(d, uint32(nins+1)))
 	}
 
 	// 7. Iterative branch relaxation to reconstruct exact rel8/rel32 bytes
@@ -1222,20 +1145,20 @@ func DecodeWithModel(data []byte, m *Model) (*ir.Program, error) {
 
 	// 8. Non-.text relocations
 	if hasDataRelocs {
-		nDataRelocs := int(getU32Small(d, m))
+		nDataRelocs := int(getU32Ctx(d, m, intCtxSmall, 0xFFFFFFFF)) + 1
 		for k := 0; k < nDataRelocs; k++ {
 			sec := ir.SecData
 			if d.getBit(1024) {
 				sec = ir.SecRodata
 			}
-			roff := getU32Small(d, m)
+			roff := getU32Ctx(d, m, intCtxLen, 0xFFFFFFFF)
 			var irv immOrReloc
 			irv.isReloc = true
 			irv.kind = uint8(d.getUniform(5))
 			if irv.kind == 4 && numCSyms > 1 {
 				irv.symIdx = d.getUniform(uint32(numCSyms))
 			}
-			irv.addend = getS32(d, m)
+			irv.addend = getS32Ctx(d, m, intCtxImm32, 0xFFFFFFFF)
 			sidx, addend := resolveIRV(irv)
 			prog.AddReloc(sec, roff, ir.Reloc32, sidx, addend)
 		}

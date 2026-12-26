@@ -6,288 +6,7 @@ import (
 	"gophenc/internal/ir"
 )
 
-// Virtual Instruction Set (VIS) opcodes (0..47).
-const (
-	visPrologue      = 0  // push %ebp; mov %esp, %ebp
-	visEpilogue      = 1  // leave; ret
-	visRetZero       = 2  // xor %eax, %eax; ret
-	visLeaveRetZero  = 3  // xor %eax, %eax; leave; ret
-	visExitSysXor    = 4  // mov $1, %eax; xor %ebx, %ebx; int $0x80
-	visExitSysMov    = 5  // mov $1, %eax; mov $0, %ebx; int $0x80
-	visCallCleanup   = 6  // call target; add $imm8, %esp
-	visMovI32R       = 7  // B8+r imm32/reloc
-	visMovRR         = 8  // 89 /r
-	visMovEbpR       = 9  // 8B 45+8*r disp8
-	visMovREbp       = 10 // 89 45+8*r disp8
-	visMovEspR       = 11 // 8B 04 24 / 8B 44 24 disp8
-	visMovREsp       = 12 // 89 04 24 / 89 44 24 disp8
-	visMovAbsR       = 13 // A1 / 8B 05+8*r disp32/reloc
-	visPushR         = 14 // 50+r
-	visPushI8        = 15 // 6A imm8
-	visPushI32       = 16 // 68 imm32/reloc
-	visPushEbp       = 17 // FF 75 disp8
-	visPushAbs       = 18 // FF 35 disp32/reloc
-	visPopR          = 19 // 58+r
-	visMovRAbs       = 20 // A3 / 89 05+8*r disp32/reloc
-	visCall          = 21 // E8 rel32 / reloc
-	visJmp           = 22 // EB / E9
-	visJcc           = 23 // 7x / 0F 8x
-	visLoop          = 24 // E0..E3
-	visRet           = 25 // C3
-	visLeave         = 26 // C9
-	visInt80         = 27 // CD 80
-	visCltd          = 28 // 99
-	visZeroReg       = 29 // 31 /r (same reg)
-	visTestSelf      = 30 // 85 /r (same reg)
-	visSubEspI8      = 31 // 83 EC imm8
-	visAddEspI8      = 32 // 83 C4 imm8
-	visAluI8R        = 33 // 83 /alu r imm8
-	visAluI32R       = 34 // 05+8*alu / 81 /alu r imm32
-	visAluRR         = 35 // (8*alu+1) /r
-	visAluAbsR       = 36 // (8*alu+3) 05+8*r disp32/reloc
-	visIncDecR       = 37 // 40+r / 48+r
-	visUnaryShiftR   = 38 // F7 /ext r  or  D1/C1 /ext r imm8
-	visMovMemR       = 39 // 8B /r mem
-	visMovRMem       = 40 // 89 /r mem
-	visMovI32Mem     = 41 // C7 /0 mem imm32/reloc
-	visAluIMem       = 42 // 83/81 /alu mem imm8/imm32
-	visAluMemR       = 43 // (8*alu+3) /r mem
-	visLeaMemR       = 44 // 8D /r mem
-	visX87Mem             = 45 // flds/fldl/fildl/fstps/fstpl mem
-	visSSEOp              = 46 // SSE/SSE2 ops
-	visRaw                = 47 // universal lossless escape
-	visPrologSub          = 48 // push %ebp; mov %esp, %ebp; sub $imm8, %esp
-	visPushI32CallCleanup = 49 // push $imm32/reloc; call target; add $imm8, %esp
-	visPushI32Call        = 50 // push $imm32/reloc; call target
-	visCmpI8RJcc          = 51 // cmpl $imm8, %r; jcc target
-	visTestSelfJcc        = 52 // testl %r, %r; jcc target
-	visIncDecJcc          = 53 // incl/decl %r; jcc target
-	visMovzxSx            = 54 // movzbl/movzwl/movsbl/movswl reg/mem -> reg
-	visImul               = 55 // imull 2-op/3-op (0F AF / 6B / 69)
-	visByteOp                  = 56 // 8-bit movb / alub reg/imm/mem
-	visMiscShort               = 57 // xchg eax,r / setcc / string+flag 1-byte & rep ops
-	visPushRPushI32CallCleanup = 58 // push %r; push $imm32/reloc; call ext; add $imm8, %esp
-	visPushRPushI32Call        = 59 // push %r; push $imm32/reloc; call ext
-	visCopy                    = 60 // in-file instruction-stream LZ77 copy
-)
-
-var misc1ByteTbl = [17]byte{
-	0xA4, 0xA5, 0xA6, 0xA7, // movsb, movsl, cmpsb, cmpsl
-	0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, // stosb, stosl, lodsb, lodsl, scasb, scasl
-	0xF8, 0xF9, 0xFC, 0xFD, // clc, stc, cld, std
-	0x60, 0x61, 0x98, // pusha, popa, cwtl
-}
-
-var x87Tbl = [5][2]byte{
-	{0xD9, 0}, // flds
-	{0xDD, 0}, // fldl
-	{0xDB, 0}, // fildl
-	{0xD9, 3}, // fstps
-	{0xDD, 3}, // fstpl
-}
-
-var sseTbl = [22][2]byte{
-	{0xF3, 0x10}, {0xF3, 0x11}, // movss
-	{0xF2, 0x10}, {0xF2, 0x11}, // movsd
-	{0xF3, 0x58}, {0xF2, 0x58}, // addss / addsd
-	{0xF3, 0x5C}, {0xF2, 0x5C}, // subss / subsd
-	{0xF3, 0x59}, {0xF2, 0x59}, // mulss / mulsd
-	{0xF3, 0x5E}, {0xF2, 0x5E}, // divss / divsd
-	{0xF3, 0x51},               // sqrtss
-	{0xF3, 0x5D}, {0xF3, 0x5F}, // minss / maxss
-	{0xF3, 0x5A}, {0xF2, 0x5A}, // cvtss2sd / cvtsd2ss
-	{0xF3, 0x2A}, {0xF2, 0x2A}, // cvtsi2ss / cvtsi2sd
-	{0x00, 0x2E}, {0x66, 0x2E}, // ucomiss / ucomisd
-	{0x00, 0x57},               // xorps
-}
-
-// ---------------- Integer & Symbol Helpers ----------------
-
-func zigzagEnc(v int32) uint32 { return (uint32(v) << 1) ^ uint32(v>>31) }
-
-func u32Class(v uint32) int {
-	if v <= 3 {
-		return int(v)
-	}
-	if v >= (1 << 16) {
-		return 18
-	}
-	bits := 0
-	for t := v; t > 1; t >>= 1 {
-		bits++
-	}
-	return bits + 2
-}
-
-func putBits(e *ransEncoder, v uint32, nbits int) {
-	for nbits > 0 {
-		k := nbits
-		if k > 8 {
-			k = 8
-		}
-		e.putUniform(v&((1<<k)-1), 1<<k)
-		v >>= k
-		nbits -= k
-	}
-}
-
-func putClassed(e *ransEncoder, v uint32, cdf []uint16, statsArr []float64) {
-	nclasses := len(cdf) - 1
-	c := u32Class(v)
-	if c >= nclasses {
-		c = nclasses - 1
-	}
-	if statsArr != nil {
-		statsArr[c]++
-	}
-	e.putCDF(c, cdf)
-	if c <= 3 {
-		return
-	}
-	if c == nclasses-1 {
-		putBits(e, v, 32)
-	} else {
-		bits := c - 2
-		putBits(e, v-(1<<bits), bits)
-	}
-}
-
-func putS32(e *ransEncoder, m *Model, st *Stats, v int32) {
-	u := zigzagEnc(v)
-	c := u32Class(u)
-	if c >= 18 {
-		c = 17
-	}
-	if st != nil {
-		st.IntClass[0][c]++
-		st.IntClassGlob[c]++
-	}
-	putClassed(e, u, m.IntClassCDF[0][:], nil)
-}
-
-func putU32Small(e *ransEncoder, m *Model, st *Stats, v uint32) {
-	c := u32Class(v)
-	if c >= 18 {
-		c = 17
-	}
-	if st != nil {
-		st.IntClass[1][c]++
-		st.IntClassGlob[c]++
-	}
-	putClassed(e, v, m.IntClassCDF[1][:], nil)
-}
-
-func putDelta(e *ransEncoder, m *Model, st *Stats, delta int32) {
-	var arr []float64
-	if st != nil {
-		arr = st.DeltaClass[:]
-	}
-	putClassed(e, zigzagEnc(delta), m.DeltaClassCDF[:], arr)
-}
-
-func putStackDisp8(e *ransEncoder, m *Model, st *Stats, disp int8) {
-	if disp&3 == 0 {
-		e.putBit(true, 3600)
-		putS32(e, m, st, int32(disp/4))
-	} else {
-		e.putBit(false, 3600)
-		putBits(e, uint32(uint8(disp)), 8)
-	}
-}
-
-func putSymName(e *ransEncoder, m *Model, st *Stats, name string) {
-	id := stdSymCount
-	for i, s := range stdSyms {
-		if s == name {
-			id = i
-			break
-		}
-	}
-	if st != nil {
-		st.StdSym[id]++
-	}
-	e.putCDF(id, m.StdSymCDF[:])
-	if id == stdSymCount {
-		putU32Small(e, m, st, uint32(len(name)))
-		for i := 0; i < len(name); i++ {
-			c := name[i]
-			if c >= 'a' && c <= 'z' {
-				e.putBit(true, 3200)
-				e.putUniform(uint32(c-'a'), 26)
-			} else {
-				e.putBit(false, 3200)
-				putBits(e, uint32(c), 8)
-			}
-		}
-	}
-}
-
-// ---------------- Section Payload Coder (Context-rANS + In-File LZ77) ----------------
-
-func putSectionBytes(e *ransEncoder, m *Model, st *Stats, buf []byte, isRodata bool) {
-	putU32Small(e, m, st, uint32(len(buf)))
-	useLZ := len(buf) >= 16
-	var prev byte
-	for i := 0; i < len(buf); {
-		if useLZ && i >= 4 && i+4 <= len(buf) {
-			bestLen, bestDist := 0, 0
-			maxL := len(buf) - i
-			if maxL > 64 {
-				maxL = 64
-			}
-			for j := 0; j < i; j++ {
-				if buf[j] != buf[i] {
-					continue
-				}
-				l := 1
-				for l < maxL && buf[j+l] == buf[i+l] {
-					l++
-				}
-				if l > bestLen {
-					bestLen = l
-					bestDist = i - j
-				}
-			}
-			if bestLen >= 4 {
-				e.putBit(true, 256)
-				e.putUniform(uint32(bestDist-1), uint32(i))
-				putU32Small(e, m, st, uint32(bestLen-4))
-				i += bestLen
-				prev = buf[i-1]
-				continue
-			}
-			e.putBit(false, 256)
-		}
-		b := buf[i]
-		if isRodata {
-			ctx := rodataCtxBucket(prev)
-			if st != nil {
-				st.RodataCtx[ctx][b]++
-				st.RodataGlob[b]++
-			}
-			e.putCDF(int(b), m.RodataCDF[ctx][:])
-		} else {
-			ctx := dataCtxBucket(prev, i)
-			if st != nil {
-				st.DataCtx[ctx][b]++
-				st.DataGlob[b]++
-			}
-			e.putCDF(int(b), m.DataCDF[ctx][:])
-		}
-		prev = b
-		i++
-	}
-}
-
 // ---------------- Relocation & Symbol Map Helpers ----------------
-
-type immOrReloc struct {
-	isReloc bool
-	kind    uint8 // 0=rodata, 1=data, 2=bss, 3=text, 4=csym
-	symIdx  uint32
-	addend  int32
-	lit     uint32
-}
 
 type symMap struct {
 	extProgIdx    []int
@@ -383,203 +102,6 @@ func buildRodataStarts(rodata []byte) []uint32 {
 	return starts
 }
 
-func availRelocKinds(numCSyms int, roLen, daLen, bssLen uint32) []uint8 {
-	var avail []uint8
-	if roLen > 0 {
-		avail = append(avail, 0)
-	}
-	if daLen > 0 {
-		avail = append(avail, 1)
-	}
-	if bssLen > 0 {
-		avail = append(avail, 2)
-	}
-	if numCSyms > 0 {
-		avail = append(avail, 4)
-	}
-	return avail
-}
-
-func putRelocOnly(e *ransEncoder, m *Model, st *Stats, irv immOrReloc, numCSyms int, roLen, daLen, bssLen uint32, roStarts []uint32) {
-	avail := availRelocKinds(numCSyms, roLen, daLen, bssLen)
-	isText := irv.kind == 3
-	if len(avail) > 0 {
-		e.putBit(isText, 32)
-	}
-	if !isText {
-		if len(avail) > 1 {
-			pos := uint32(0)
-			for idx, k := range avail {
-				if k == irv.kind {
-					pos = uint32(idx)
-					break
-				}
-			}
-			e.putUniform(pos, uint32(len(avail)))
-		}
-	}
-	if irv.kind == 4 {
-		if numCSyms > 1 {
-			e.putUniform(irv.symIdx, uint32(numCSyms))
-		}
-		putS32(e, m, st, irv.addend)
-		return
-	}
-	if irv.kind == 0 && len(roStarts) > 0 {
-		sidx := -1
-		if irv.addend >= 0 {
-			for idx, off := range roStarts {
-				if off == uint32(irv.addend) {
-					sidx = idx
-					break
-				}
-			}
-		}
-		if sidx >= 0 {
-			e.putBit(true, 3900)
-			if len(roStarts) > 1 {
-				e.putUniform(uint32(sidx), uint32(len(roStarts)))
-			}
-			return
-		}
-		e.putBit(false, 3900)
-	}
-	bound := sectionBound(irv.kind, roLen, daLen, bssLen)
-	if bound > 0 && bound <= 2048 {
-		inB := irv.addend >= 0 && uint32(irv.addend) <= bound
-		e.putBit(inB, 4000)
-		if inB {
-			if irv.kind == 1 || irv.kind == 2 {
-				isZero := irv.addend == 0
-				e.putBit(isZero, 2400)
-				if isZero {
-					return
-				}
-				if bound >= 4 {
-					aligned := irv.addend&3 == 0
-					e.putBit(aligned, 3600)
-					if aligned {
-						e.putUniform(uint32(irv.addend)/4, bound/4+1)
-						return
-					}
-				}
-			}
-			e.putUniform(uint32(irv.addend), bound+1)
-		} else {
-			putS32(e, m, st, irv.addend)
-		}
-	} else {
-		putS32(e, m, st, irv.addend)
-	}
-}
-
-func putImmOrReloc(e *ransEncoder, m *Model, st *Stats, irv immOrReloc, relocProb uint16, numCSyms int, roLen, daLen, bssLen uint32, roStarts []uint32) {
-	e.putBit(irv.isReloc, relocProb)
-	if !irv.isReloc {
-		putS32(e, m, st, int32(irv.lit))
-		return
-	}
-	putRelocOnly(e, m, st, irv, numCSyms, roLen, daLen, bssLen, roStarts)
-}
-
-// ---------------- General Memory Operand (ModR/M + SIB + disp) ----------------
-
-type memOp struct {
-	mode    uint8 // 0..5
-	reg     uint8
-	ss      uint8
-	disp8   int8
-	disp32  immOrReloc
-	byteLen int
-}
-
-func parseMemOp(p []byte, insnOff uint32, modrmPos int, rel *ir.Reloc, prog *ir.Program, sm *symMap) (memOp, bool) {
-	if len(p) < 1 {
-		return memOp{}, false
-	}
-	mod := (p[0] >> 6) & 3
-	rm := p[0] & 7
-	if mod == 3 {
-		return memOp{}, false
-	}
-	relHere := false
-	var relOff uint32
-	if rel != nil && rel.Type == ir.Reloc32 && rel.Offset >= insnOff+uint32(modrmPos) {
-		relOff = rel.Offset - (insnOff + uint32(modrmPos))
-		relHere = true
-	}
-	if mod == 1 && rm == 5 && len(p) >= 2 && (!relHere || relOff >= 2) {
-		return memOp{mode: 0, disp8: int8(p[1]), byteLen: 2}, true
-	}
-	if rm == 4 && len(p) >= 2 && p[1] == 0x24 {
-		if mod == 0 && (!relHere || relOff >= 2) {
-			return memOp{mode: 1, disp8: 0, byteLen: 2}, true
-		}
-		if mod == 1 && len(p) >= 3 && (!relHere || relOff >= 3) {
-			return memOp{mode: 1, disp8: int8(p[2]), byteLen: 3}, true
-		}
-	}
-	if mod == 0 && rm == 5 && len(p) >= 5 && (!relHere || relOff == 1 || relOff >= 5) {
-		var d32 immOrReloc
-		if relHere && relOff == 1 {
-			d32 = fillRelocTarget(prog, sm, rel)
-		} else {
-			d32.lit = binary.LittleEndian.Uint32(p[1:5])
-		}
-		return memOp{mode: 2, disp32: d32, byteLen: 5}, true
-	}
-	if mod == 0 && rm != 4 && rm != 5 && (!relHere || relOff >= 1) {
-		return memOp{mode: 3, reg: rm, byteLen: 1}, true
-	}
-	if mod == 1 && rm != 4 && rm != 5 && len(p) >= 2 && (!relHere || relOff >= 2) {
-		return memOp{mode: 4, reg: rm, disp8: int8(p[1]), byteLen: 2}, true
-	}
-	if mod == 0 && rm == 4 && len(p) >= 6 && (p[1]&7) == 5 && ((p[1]>>3)&7) != 4 && (!relHere || relOff == 2 || relOff >= 6) {
-		var d32 immOrReloc
-		if relHere && relOff == 2 {
-			d32 = fillRelocTarget(prog, sm, rel)
-		} else {
-			d32.lit = binary.LittleEndian.Uint32(p[2:6])
-		}
-		return memOp{mode: 5, ss: (p[1] >> 6) & 3, reg: (p[1] >> 3) & 7, disp32: d32, byteLen: 6}, true
-	}
-	return memOp{}, false
-}
-
-func putMemOp(e *ransEncoder, m *Model, st *Stats, mo memOp, numCSyms int, roLen, daLen, bssLen uint32, roStarts []uint32) {
-	if st != nil {
-		st.MemMode[mo.mode]++
-	}
-	e.putCDF(int(mo.mode), m.MemModeCDF[:])
-	switch mo.mode {
-	case 0, 1:
-		putStackDisp8(e, m, st, mo.disp8)
-	case 2:
-		putImmOrReloc(e, m, st, mo.disp32, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-	case 3:
-		if st != nil {
-			st.RegCtx[3][mo.reg]++
-			st.RegGlobal[mo.reg]++
-		}
-		e.putCDF(int(mo.reg), m.RegCDF[3][:])
-	case 4:
-		if st != nil {
-			st.RegCtx[3][mo.reg]++
-			st.RegGlobal[mo.reg]++
-		}
-		e.putCDF(int(mo.reg), m.RegCDF[3][:])
-		putS32(e, m, st, int32(mo.disp8))
-	case 5:
-		e.putUniform(uint32(mo.ss), 4)
-		if st != nil {
-			st.RegCtx[3][mo.reg]++
-			st.RegGlobal[mo.reg]++
-		}
-		e.putCDF(int(mo.reg), m.RegCDF[3][:])
-		putImmOrReloc(e, m, st, mo.disp32, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-	}
-}
-
 func findInsnReloc(prog *ir.Program, i int) *ir.Reloc {
 	start := prog.Insns[i].Offset
 	end := start + uint32(len(prog.Insns[i].Bytes))
@@ -604,7 +126,7 @@ func findInsnByOff(prog *ir.Program, targetOff uint32) int {
 	return -1
 }
 
-// ---------------- Public Encode & Stats API ----------------
+// ---------------- Public Encode, Stats & 2-Pass EM Training API ----------------
 
 // Encode compresses an encoded ir.Program using the built-in trained Model.
 func Encode(prog *ir.Program) []byte {
@@ -613,18 +135,72 @@ func Encode(prog *ir.Program) []byte {
 
 // EncodeWithModel compresses prog using a caller-supplied Model (used for CV).
 func EncodeWithModel(prog *ir.Program, m *Model) []byte {
-	return encodeImpl(prog, m, nil)
+	return encodeImpl(prog, m, nil, nil)
 }
 
-// CollectStats walks prog and accumulates token frequencies into st.
+// CollectStats walks prog using DefaultModel and accumulates token frequencies into st.
 func CollectStats(prog *ir.Program, st *Stats) {
-	encodeImpl(prog, &DefaultModel, st)
+	encodeImpl(prog, &DefaultModel, st, nil)
 }
 
-func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
-	var enc ransEncoder
+// CollectStatsWithModel walks prog using model m and accumulates token frequencies into st.
+func CollectStatsWithModel(prog *ir.Program, m *Model, st *Stats) {
+	encodeImpl(prog, m, st, nil)
+}
+
+// TrainModel trains a Model on progs using 2-pass EM from an uninformative prior
+// (zero leakage from DefaultModel).
+func TrainModel(progs []*ir.Program) *Model {
+	base := (&Stats{}).BuildModel()
+	var st1 Stats
+	for _, p := range progs {
+		encodeImpl(p, base, &st1, nil)
+	}
+	m1 := st1.BuildModel()
+	var st2 Stats
+	for _, p := range progs {
+		encodeImpl(p, m1, &st2, nil)
+	}
+	return st2.BuildModel()
+}
+
+// TrainModelBlended trains a Model combining primary programs (weight 1.0) and
+// auxiliary corpus programs (scaled by auxScale with per-file size capping).
+func TrainModelBlended(primary []*ir.Program, aux []*ir.Program, auxScale float64) *Model {
+	base := (&Stats{}).BuildModel()
+	collectBlended := func(ref *Model) *Model {
+		var st Stats
+		for _, p := range primary {
+			encodeImpl(p, ref, &st, nil)
+		}
+		if len(aux) > 0 && auxScale > 0 {
+			for _, p := range aux {
+				var fs Stats
+				encodeImpl(p, ref, &fs, nil)
+				secSz := float64(len(p.Text) + len(p.Data) + len(p.Rodata))
+				w := auxScale
+				if secSz > 300 {
+					w *= 300.0 / secSz
+				}
+				st.AddWeighted(&fs, w)
+			}
+		}
+		return st.BuildModel()
+	}
+	m1 := collectBlended(base)
+	return collectBlended(m1)
+}
+
+func encodeProfile(prog *ir.Program, m *Model, prof map[string]float64) []byte {
+	return encodeImpl(prog, m, nil, prof)
+}
+
+func encodeImpl(prog *ir.Program, m *Model, st *Stats, prof map[string]float64) []byte {
+	enc := newACEncoder()
+	enc.prof = prof
 	sm := buildSymMap(prog)
-	numCSyms := len(sm.extProgIdx) + len(sm.globProgIdx)
+	numExt := len(sm.extProgIdx)
+	numCSyms := numExt + len(sm.globProgIdx)
 
 	numDataRelocs := 0
 	for _, r := range prog.Relocs {
@@ -637,18 +213,40 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 		extraGlobs--
 	}
 
-	// 1. Header flags
-	enc.putBit(len(prog.Data) > 0, 2048)
-	enc.putBit(len(prog.Rodata) > 0, 2400)
-	enc.putBit(prog.BssSize > 0, 1200)
-	enc.putBit(extraGlobs > 0, 1000)
-	enc.putBit(len(sm.extProgIdx) > 0, 3200)
-	enc.putBit(numDataRelocs > 0, 200)
-	enc.putBit(sm.mainAt0, 3600)
+	// 1. Joint Header flags
+	enc.setTag("header")
+	putHdr := func(idx int, v bool) {
+		if st != nil {
+			st.HdrBitTotal[idx]++
+			if v {
+				st.HdrBitTrue[idx]++
+			}
+		}
+		enc.putBit(v, m.HdrBitProb[idx])
+	}
+	hasExt := numExt > 0
+	extOff := 0
+	if hasExt {
+		extOff = 1
+	}
+	putHdr(0, hasExt)
+	putHdr(1+extOff, len(prog.Data) > 0)
+	putHdr(3+extOff, len(prog.Rodata) > 0)
+	putHdr(5, prog.BssSize > 0)
+	putHdr(6, extraGlobs > 0)
+	putHdr(7, numDataRelocs > 0)
+	putHdr(8+extOff, sm.mainAt0)
 
 	// 2. Non-text sections
 	if prog.BssSize > 0 {
-		putU32Small(&enc, m, st, prog.BssSize)
+		enc.setTag("bss")
+		aligned := prog.BssSize&3 == 0
+		enc.putBit(aligned, 3400)
+		if aligned {
+			putU32Ctx(&enc, m, st, intCtxLen, prog.BssSize/4-1, 0x3FFFFFFF)
+		} else {
+			putU32Ctx(&enc, m, st, intCtxLen, prog.BssSize-1, 0xFFFFFFFF)
+		}
 	}
 	if len(prog.Rodata) > 0 {
 		putSectionBytes(&enc, m, st, prog.Rodata, true)
@@ -657,43 +255,39 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 		putSectionBytes(&enc, m, st, prog.Data, false)
 	}
 
-	// 3. External symbols
-	if len(sm.extProgIdx) > 0 {
-		putU32Small(&enc, m, st, uint32(len(sm.extProgIdx)))
-		for _, pidx := range sm.extProgIdx {
-			putSymName(&enc, m, st, prog.Syms[pidx].Name)
+	// 3. External symbols (with duplicate StdSym exclusion)
+	var extSymPrior []uint32
+	if numExt > 0 {
+		enc.setTag("extsym.cnt")
+		putU32Ctx(&enc, m, st, intCtxSmall, uint32(numExt-1), 0xFFFFFFFF)
+		extSymPrior = make([]uint32, numExt)
+		var usedExt [stdSymCount]bool
+		for k, pidx := range sm.extProgIdx {
+			extSymPrior[k] = putSymNameExcl(&enc, m, st, prog.Syms[pidx].Name, &usedExt)
 		}
 	}
 
-	// 4. Instruction count
-	nins := len(prog.Insns)
-	putU32Small(&enc, m, st, uint32(nins))
-
-	// 5. Extra global symbols
+	// 4. Extra global symbols (names & non-.text values upfront; .text InsnIdx after visEOF)
+	startG := 0
+	if sm.mainAt0 {
+		startG = 1
+	}
 	if extraGlobs > 0 {
-		putU32Small(&enc, m, st, uint32(extraGlobs))
-		startG := 0
-		if sm.mainAt0 {
-			startG = 1
-		}
+		enc.setTag("globsym")
+		putU32Ctx(&enc, m, st, intCtxSmall, uint32(extraGlobs-1), 0xFFFFFFFF)
 		for _, pidx := range sm.globProgIdx[startG:] {
 			s := &prog.Syms[pidx]
-			putSymName(&enc, m, st, s.Name)
+			putSymNameExcl(&enc, m, st, s.Name, nil)
+			enc.setTag("globsym")
 			enc.putUniform(uint32(s.Section-1), 4)
 			enc.putBit(s.IsHidden, 200)
-			if s.Section == ir.SecText {
-				idx := findInsnByOff(prog, s.Value)
-				if idx < 0 {
-					idx = 0
-				}
-				enc.putUniform(uint32(idx), uint32(nins+1))
-			} else {
-				putU32Small(&enc, m, st, s.Value)
+			if s.Section != ir.SecText {
+				putU32Ctx(&enc, m, st, intCtxLen, s.Value, 0xFFFFFFFF)
 			}
 		}
 	}
 
-	// Mark branch targets and global labels so macros never split a target
+	nins := len(prog.Insns)
 	isTarget := make([]bool, nins+2)
 	for _, pidx := range sm.globProgIdx {
 		s := &prog.Syms[pidx]
@@ -703,146 +297,181 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 			}
 		}
 	}
-	for i := 0; i < nins; i++ {
-		if findInsnReloc(prog, i) != nil {
-			continue
+	localBranchInfo := func(idx int) (decBrKind, uint8, int, bool) {
+		if findInsnReloc(prog, idx) != nil {
+			return decBrNone, 0, 0, false
 		}
-		ins := &prog.Insns[i]
+		ins := &prog.Insns[idx]
 		b := ins.Bytes
-		var toff uint32
-		hasTgt := false
-		if len(b) == 2 && (b[0] == 0xEB || (b[0] >= 0x70 && b[0] <= 0x7F) || (b[0] >= 0xE0 && b[0] <= 0xE3)) {
-			toff = uint32(int32(ins.Offset+2) + int32(int8(b[1])))
-			hasTgt = true
-		} else if len(b) == 5 && (b[0] == 0xE8 || b[0] == 0xE9) {
-			toff = uint32(int32(ins.Offset+5) + int32(binary.LittleEndian.Uint32(b[1:5])))
-			hasTgt = true
-		} else if len(b) == 6 && b[0] == 0x0F && b[1] >= 0x80 && b[1] <= 0x8F {
-			toff = uint32(int32(ins.Offset+6) + int32(binary.LittleEndian.Uint32(b[2:6])))
-			hasTgt = true
-		}
-		if hasTgt {
-			if tidx := findInsnByOff(prog, toff); tidx >= 0 && tidx <= nins {
-				isTarget[tidx] = true
-			}
-		}
-	}
-
-	// 6. Instruction stream
-	prevCtx := 0
-	roLen, daLen, bssLen := uint32(len(prog.Rodata)), uint32(len(prog.Data)), prog.BssSize
-	roStarts := buildRodataStarts(prog.Rodata)
-
-	emitOp := func(op int) {
-		if st != nil {
-			st.OpCtx[prevCtx][op]++
-			st.OpGlobal[op]++
-		}
-		enc.putCDF(op, m.OpCDF[prevCtx][:])
-		prevCtx = visCtxBucket(op)
-	}
-	emitReg := func(ctx, r int) {
-		if st != nil {
-			st.RegCtx[ctx][r]++
-			st.RegGlobal[r]++
-		}
-		enc.putCDF(r, m.RegCDF[ctx][:])
-	}
-	emitAlu := func(a int) {
-		if st != nil {
-			st.Alu[a]++
-		}
-		enc.putCDF(a, m.AluCDF[:])
-	}
-	emitCC := func(c int) {
-		if st != nil {
-			st.CC[c]++
-		}
-		enc.putCDF(c, m.CCCDF[:])
-	}
-
-	// Helper to check if instruction j is a local Jcc and return (cc, targetIdx, ok).
-	matchJcc := func(j int) (int, int, bool) {
-		if findInsnReloc(prog, j) != nil {
-			return 0, 0, false
-		}
-		ins := &prog.Insns[j]
-		b := ins.Bytes
-		if len(b) == 2 && b[0] >= 0x70 && b[0] <= 0x7F {
+		if len(b) == 2 && b[0] == 0xEB {
 			toff := uint32(int32(ins.Offset+2) + int32(int8(b[1])))
 			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
-				return int(b[0] - 0x70), tidx, true
+				return decBrJmp, 0, tidx, true
+			}
+		} else if len(b) == 5 && b[0] == 0xE9 {
+			toff := uint32(int32(ins.Offset+5) + int32(binary.LittleEndian.Uint32(b[1:5])))
+			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
+				return decBrJmp, 0, tidx, true
+			}
+		} else if len(b) == 2 && b[0] >= 0x70 && b[0] <= 0x7F {
+			toff := uint32(int32(ins.Offset+2) + int32(int8(b[1])))
+			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
+				return decBrJcc, b[0] - 0x70, tidx, true
 			}
 		} else if len(b) == 6 && b[0] == 0x0F && b[1] >= 0x80 && b[1] <= 0x8F {
 			toff := uint32(int32(ins.Offset+6) + int32(binary.LittleEndian.Uint32(b[2:6])))
 			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
-				return int(b[1] - 0x80), tidx, true
+				return decBrJcc, b[1] - 0x80, tidx, true
 			}
+		} else if len(b) == 2 && b[0] >= 0xE0 && b[0] <= 0xE3 {
+			toff := uint32(int32(ins.Offset+2) + int32(int8(b[1])))
+			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
+				return decBrLoop, b[0] - 0xE0, tidx, true
+			}
+		} else if len(b) == 5 && b[0] == 0xE8 {
+			toff := uint32(int32(ins.Offset+5) + int32(binary.LittleEndian.Uint32(b[1:5])))
+			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
+				return decBrCall, 0, tidx, true
+			}
+		}
+		return decBrNone, 0, 0, false
+	}
+
+	for i := 0; i < nins; i++ {
+		if _, _, tidx, ok := localBranchInfo(i); ok && tidx >= 0 && tidx <= nins {
+			isTarget[tidx] = true
+		}
+	}
+
+	cachedInsns := make([]cachedInsn, nins)
+	isBranch := make([]bool, nins)
+	brKinds := make([]decBrKind, nins)
+	brSubs := make([]uint8, nins)
+	brTgts := make([]int, nins)
+	for i := 0; i < nins; i++ {
+		bk, bs, bt, ok := localBranchInfo(i)
+		if ok {
+			isBranch[i] = true
+			brKinds[i] = bk
+			brSubs[i] = bs
+			brTgts[i] = bt
+			continue
+		}
+		ins := &prog.Insns[i]
+		r := findInsnReloc(prog, i)
+		cb := append([]byte(nil), ins.Bytes...)
+		ci := cachedInsn{bytes: cb}
+		if r != nil {
+			roff := int(r.Offset - ins.Offset)
+			for k := roff; k < roff+4 && k < len(cb); k++ {
+				cb[k] = 0
+			}
+			ci.hasReloc = true
+			ci.relocOff = roff
+			ci.relocType = r.Type
+			ci.relocIRV = fillRelocTarget(prog, &sm, r)
+		}
+		cachedInsns[i] = ci
+	}
+
+	cs := newCodecState(m, st, numExt, numCSyms, prog.Rodata, prog.Data, prog.BssSize, extSymPrior)
+
+	recordRange := func(s *codecState, start, count int) {
+		for k := start; k < start+count; k++ {
+			if !isBranch[k] {
+				s.recordCachedInsn(cachedInsns[k])
+			}
+		}
+	}
+
+	matchJcc := func(j int) (int, int, bool) {
+		if isBranch[j] && brKinds[j] == decBrJcc {
+			return int(brSubs[j]), brTgts[j], true
 		}
 		return 0, 0, false
 	}
 
-	// Helpers for in-file instruction-stream LZ77 (visCopy)
-	isLocalBranch := func(idx int) bool {
-		if findInsnReloc(prog, idx) != nil {
-			return false
-		}
-		b := prog.Insns[idx].Bytes
-		if len(b) == 2 && (b[0] == 0xEB || (b[0] >= 0x70 && b[0] <= 0x7F) || (b[0] >= 0xE0 && b[0] <= 0xE3)) {
-			return true
-		}
-		if len(b) == 5 && (b[0] == 0xE8 || b[0] == 0xE9) {
-			return true
-		}
-		if len(b) == 6 && b[0] == 0x0F && b[1] >= 0x80 && b[1] <= 0x8F {
-			return true
-		}
-		return false
-	}
 	sameEncodedInsn := func(a, b int) bool {
-		if isLocalBranch(a) || isLocalBranch(b) {
+		if isBranch[a] != isBranch[b] {
 			return false
 		}
-		ba, bb := prog.Insns[a].Bytes, prog.Insns[b].Bytes
-		if len(ba) != len(bb) {
-			return false
+		if isBranch[a] {
+			return brKinds[a] == brKinds[b] && brSubs[a] == brSubs[b] && (brTgts[a]-a) == (brTgts[b]-b)
 		}
-		for k := range ba {
-			if ba[k] != bb[k] {
-				return false
-			}
-		}
-		ra, rb := findInsnReloc(prog, a), findInsnReloc(prog, b)
-		if (ra == nil) != (rb == nil) {
-			return false
-		}
-		if ra != nil {
-			if ra.Type != rb.Type || (ra.Offset-prog.Insns[a].Offset) != (rb.Offset-prog.Insns[b].Offset) {
-				return false
-			}
-			ta := fillRelocTarget(prog, &sm, ra)
-			tb := fillRelocTarget(prog, &sm, rb)
-			if ta != tb {
-				return false
-			}
-		}
-		return true
+		return cachedInsns[a].equal(cachedInsns[b])
 	}
 
-	for i := 0; i < nins; {
+	matchExtCall := func(idx int) (uint32, bool) {
+		r := findInsnReloc(prog, idx)
+		b := prog.Insns[idx].Bytes
+		if len(b) == 5 && b[0] == 0xE8 && r != nil && r.Type == ir.RelocPC32 &&
+			r.Offset == prog.Insns[idx].Offset+1 && r.Addend == -4 && sm.progToCompact[r.SymIdx] >= 0 {
+			return uint32(sm.progToCompact[r.SymIdx]), true
+		}
+		return 0, false
+	}
+
+	matchPushI32 := func(idx int) (immOrReloc, bool) {
+		r := findInsnReloc(prog, idx)
+		b := prog.Insns[idx].Bytes
+		if len(b) == 5 && b[0] == 0x68 && (r == nil || (r.Type == ir.Reloc32 && r.Offset == prog.Insns[idx].Offset+1)) {
+			var irv immOrReloc
+			if r != nil {
+				irv = fillRelocTarget(prog, &sm, r)
+			} else {
+				irv.lit = binary.LittleEndian.Uint32(b[1:5])
+			}
+			return irv, true
+		}
+		return immOrReloc{}, false
+	}
+
+	matchPushAbs := func(idx int) (immOrReloc, bool) {
+		r := findInsnReloc(prog, idx)
+		b := prog.Insns[idx].Bytes
+		if len(b) == 6 && b[0] == 0xFF && b[1] == 0x35 && (r == nil || (r.Type == ir.Reloc32 && r.Offset == prog.Insns[idx].Offset+2)) {
+			var irv immOrReloc
+			if r != nil {
+				irv = fillRelocTarget(prog, &sm, r)
+			} else {
+				irv.lit = binary.LittleEndian.Uint32(b[2:6])
+			}
+			return irv, true
+		}
+		return immOrReloc{}, false
+	}
+
+	matchAddEsp := func(idx int) (int8, bool) {
+		r := findInsnReloc(prog, idx)
+		b := prog.Insns[idx].Bytes
+		if r == nil && len(b) == 3 && b[0] == 0x83 && b[1] == 0xC4 {
+			return int8(b[2]), true
+		}
+		return 0, false
+	}
+
+	// encodeStep encodes one token starting at instruction index i and returns the number of
+	// instructions consumed. When allowCopy/allowRepeat are true, it evaluates exact bit costs
+	// on cloned state so visCopy and visRepeat1 are ONLY emitted when strictly profitable!
+	var encodeStep func(e *acEncoder, s *codecState, i int, allowCopy, allowRepeat bool) int
+	encodeStep = func(e *acEncoder, s *codecState, i int, allowCopy, allowRepeat bool) int {
 		in0 := &prog.Insns[i]
 		r0 := findInsnReloc(prog, i)
 		b0 := in0.Bytes
 
-		// In-file instruction-stream LZ77 (visCopy) for repeated sequences >= 3 insns
-		// (or 2 insns totaling >= 9 raw bytes)
-		if i >= 2 && i+2 <= nins {
+		// Cost-gated in-file instruction-stream LZ77 (visCopy, len >= 2)
+		if allowCopy && i >= 2 && i+2 <= nins {
 			bestLen, bestDist, bestRaw := 0, 0, 0
 			maxL := nins - i
-			if maxL > 16 {
-				maxL = 16
+			if maxL > 24 {
+				maxL = 24
 			}
-			for j := 0; j < i; j++ {
+			win := i
+			if win > 1024 {
+				win = 1024
+			}
+			minJ := i - win
+			for j := i - 1; j >= minJ; j-- {
 				if !sameEncodedInsn(j, i) {
 					continue
 				}
@@ -858,41 +487,81 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 					bestRaw = rawB
 				}
 			}
-			if bestLen >= 3 || (bestLen == 2 && bestRaw >= 9) {
-				emitOp(visCopy)
-				enc.putUniform(uint32(bestDist-1), uint32(i))
-				putU32Small(&enc, m, st, uint32(bestLen-2))
-				i += bestLen
-				continue
+			if bestLen >= 2 {
+				dCopy := newACDryEncoder()
+				sCopy := s.clone()
+				sCopy.putOp(&dCopy, i, visCopy)
+				putU32Bounded(&dCopy, uint32(bestDist-1), uint32(win-1), m.DeltaClassCDF[1][:], nil, nil)
+				putU32Ctx(&dCopy, m, nil, intCtxSmall, uint32(bestLen-2), 22)
+
+				dNorm := newACDryEncoder()
+				sNorm := s.clone()
+				for k := i; k < i+bestLen; {
+					step := encodeStep(&dNorm, sNorm, k, false, true)
+					k += step
+					if k > i+bestLen {
+						// Normal macro extended past bestLen; don't unfairly compare
+						dNorm.dryBits = 0
+						break
+					}
+				}
+				if dNorm.dryBits > 0 && dCopy.dryBits+0.15 < dNorm.dryBits {
+					s.putOp(e, i, visCopy)
+					putU32Bounded(e, uint32(bestDist-1), uint32(win-1), m.DeltaClassCDF[1][:], nil, nil)
+					putU32Ctx(e, m, s.st, intCtxSmall, uint32(bestLen-2), 22)
+					s.callStack = 0
+					recordRange(s, i, bestLen)
+					return bestLen
+				}
 			}
 		}
 
-		// 4-instruction macro: push %r; push $imm32/reloc; call ext; add $imm8, %esp
+		// 4-instruction macros
 		if i+3 < nins && !isTarget[i+1] && !isTarget[i+2] && !isTarget[i+3] {
-			r1 := findInsnReloc(prog, i+1)
-			r2 := findInsnReloc(prog, i+2)
-			r3 := findInsnReloc(prog, i+3)
-			b1, b2, b3 := prog.Insns[i+1].Bytes, prog.Insns[i+2].Bytes, prog.Insns[i+3].Bytes
-			if r0 == nil && len(b0) == 1 && b0[0] >= 0x50 && b0[0] <= 0x57 &&
-				len(b1) == 5 && b1[0] == 0x68 && (r1 == nil || (r1.Type == ir.Reloc32 && r1.Offset == prog.Insns[i+1].Offset+1)) &&
-				len(b2) == 5 && b2[0] == 0xE8 && r2 != nil && r2.Type == ir.RelocPC32 &&
-				r2.Offset == prog.Insns[i+2].Offset+1 && r2.Addend == -4 && sm.progToCompact[r2.SymIdx] >= 0 &&
-				r3 == nil && len(b3) == 3 && b3[0] == 0x83 && b3[1] == 0xC4 {
-				emitOp(visPushRPushI32CallCleanup)
-				emitReg(0, int(b0[0]-0x50))
-				var irv immOrReloc
-				if r1 != nil {
-					irv = fillRelocTarget(prog, &sm, r1)
-				} else {
-					irv.lit = binary.LittleEndian.Uint32(b1[1:5])
+			if r0 == nil && len(b0) == 1 && b0[0] >= 0x50 && b0[0] <= 0x57 {
+				if irv1, ok1 := matchPushI32(i + 1); ok1 {
+					if csym, ok2 := matchExtCall(i + 2); ok2 {
+						if d8, ok3 := matchAddEsp(i + 3); ok3 {
+							s.putOp(e, i, visPushRPushI32CallCleanup)
+							s.putReg(e, regCtxPushPop, int(b0[0]-0x50))
+							s.putImmOrReloc(e, irv1, 3900)
+							s.putCallSym(e, csym)
+							s.putCallCleanupAdj(e, d8, 8)
+							recordRange(s, i, 4)
+							return 4
+						}
+					}
 				}
-				putImmOrReloc(&enc, m, st, irv, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-				if numCSyms > 1 {
-					enc.putUniform(uint32(sm.progToCompact[r2.SymIdx]), uint32(numCSyms))
+			}
+			if irv0, ok0 := matchPushI32(i); ok0 {
+				if irv1, ok1 := matchPushI32(i + 1); ok1 {
+					if csym, ok2 := matchExtCall(i + 2); ok2 {
+						if d8, ok3 := matchAddEsp(i + 3); ok3 {
+							s.putOp(e, i, visPush2I32CallCleanup)
+							s.putImmOrReloc(e, irv0, 3900)
+							s.putImmOrReloc(e, irv1, 3900)
+							s.putCallSym(e, csym)
+							s.putCallCleanupAdj(e, d8, 8)
+							recordRange(s, i, 4)
+							return 4
+						}
+					}
 				}
-				putStackDisp8(&enc, m, st, int8(b3[2]))
-				i += 4
-				continue
+			}
+			if irv0, ok0 := matchPushAbs(i); ok0 {
+				if irv1, ok1 := matchPushI32(i + 1); ok1 {
+					if csym, ok2 := matchExtCall(i + 2); ok2 {
+						if d8, ok3 := matchAddEsp(i + 3); ok3 {
+							s.putOp(e, i, visPushAbsPushI32CallCleanup)
+							s.putImmOrReloc(e, irv0, 3950)
+							s.putImmOrReloc(e, irv1, 3900)
+							s.putCallSym(e, csym)
+							s.putCallCleanupAdj(e, d8, 8)
+							recordRange(s, i, 4)
+							return 4
+						}
+					}
+				}
 			}
 		}
 
@@ -901,76 +570,78 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 			r1 := findInsnReloc(prog, i+1)
 			r2 := findInsnReloc(prog, i+2)
 			b1, b2 := prog.Insns[i+1].Bytes, prog.Insns[i+2].Bytes
-			// push %r; push $imm32/reloc; call ext
-			if r0 == nil && len(b0) == 1 && b0[0] >= 0x50 && b0[0] <= 0x57 &&
-				len(b1) == 5 && b1[0] == 0x68 && (r1 == nil || (r1.Type == ir.Reloc32 && r1.Offset == prog.Insns[i+1].Offset+1)) &&
-				len(b2) == 5 && b2[0] == 0xE8 && r2 != nil && r2.Type == ir.RelocPC32 &&
-				r2.Offset == prog.Insns[i+2].Offset+1 && r2.Addend == -4 && sm.progToCompact[r2.SymIdx] >= 0 {
-				emitOp(visPushRPushI32Call)
-				emitReg(0, int(b0[0]-0x50))
-				var irv immOrReloc
-				if r1 != nil {
-					irv = fillRelocTarget(prog, &sm, r1)
-				} else {
-					irv.lit = binary.LittleEndian.Uint32(b1[1:5])
+			if r0 == nil && len(b0) == 1 && b0[0] >= 0x50 && b0[0] <= 0x57 {
+				if irv1, ok1 := matchPushI32(i + 1); ok1 {
+					if csym, ok2 := matchExtCall(i + 2); ok2 {
+						s.putOp(e, i, visPushRPushI32Call)
+						s.putReg(e, regCtxPushPop, int(b0[0]-0x50))
+						s.putImmOrReloc(e, irv1, 3900)
+						s.putCallSym(e, csym)
+						s.addCallStack(8)
+						recordRange(s, i, 3)
+						return 3
+					}
 				}
-				putImmOrReloc(&enc, m, st, irv, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-				if numCSyms > 1 {
-					enc.putUniform(uint32(sm.progToCompact[r2.SymIdx]), uint32(numCSyms))
+			}
+			if irv0, ok0 := matchPushI32(i); ok0 {
+				if csym, ok1 := matchExtCall(i + 1); ok1 {
+					if d8, ok2 := matchAddEsp(i + 2); ok2 {
+						s.putOp(e, i, visPushI32CallCleanup)
+						s.putImmOrReloc(e, irv0, 3900)
+						s.putCallSym(e, csym)
+						s.putCallCleanupAdj(e, d8, 4)
+						recordRange(s, i, 3)
+						return 3
+					}
 				}
-				i += 3
-				continue
 			}
 			if r0 == nil && r1 == nil && r2 == nil {
 				if len(b0) == 2 && b0[0] == 0x31 && b0[1] == 0xC0 &&
 					len(b1) == 1 && b1[0] == 0xC9 && len(b2) == 1 && b2[0] == 0xC3 {
-					emitOp(visLeaveRetZero)
-					i += 3
-					continue
+					s.putOp(e, i, visLeaveRetZero)
+					s.clearShadowStack()
+					recordRange(s, i, 3)
+					return 3
+				}
+				if len(b0) == 1 && b0[0] >= 0x58 && b0[0] <= 0x5F &&
+					len(b1) == 2 && b1[0] == 0x31 && b1[1] == 0xC0 &&
+					len(b2) == 1 && b2[0] == 0xC3 {
+					s.putOp(e, i, visPopRetZero)
+					s.putPopReg(e, int(b0[0]-0x58))
+					s.clearShadowStack()
+					recordRange(s, i, 3)
+					return 3
+				}
+				if len(b0) == 1 && b0[0] == 0x53 && len(b1) == 1 && b1[0] == 0x56 && len(b2) == 1 && b2[0] == 0x57 {
+					s.putOp(e, i, visPushCalleeSave)
+					s.putSubBit(e, 0, true)
+					s.pushShadowReg(3)
+					s.pushShadowReg(6)
+					s.pushShadowReg(7)
+					recordRange(s, i, 3)
+					return 3
 				}
 				if len(b0) == 5 && b0[0] == 0xB8 && binary.LittleEndian.Uint32(b0[1:5]) == 1 &&
-					len(b1) == 2 && b1[0] == 0x31 && b1[1] == 0xDB &&
 					len(b2) == 2 && b2[0] == 0xCD && b2[1] == 0x80 {
-					emitOp(visExitSysXor)
-					i += 3
-					continue
+					isXor := len(b1) == 2 && b1[0] == 0x31 && b1[1] == 0xDB
+					isMov := len(b1) == 5 && b1[0] == 0xBB && binary.LittleEndian.Uint32(b1[1:5]) == 0
+					if isXor || isMov {
+						s.putOp(e, i, visExitSys)
+						s.putSubBit(e, 1, isXor)
+						s.clearShadowStack()
+						recordRange(s, i, 3)
+						return 3
+					}
 				}
-				if len(b0) == 5 && b0[0] == 0xB8 && binary.LittleEndian.Uint32(b0[1:5]) == 1 &&
-					len(b1) == 5 && b1[0] == 0xBB && binary.LittleEndian.Uint32(b1[1:5]) == 0 &&
-					len(b2) == 2 && b2[0] == 0xCD && b2[1] == 0x80 {
-					emitOp(visExitSysMov)
-					i += 3
-					continue
-				}
-				// push %ebp; mov %esp, %ebp; sub $imm8, %esp
 				if len(b0) == 1 && b0[0] == 0x55 &&
 					len(b1) == 2 && b1[0] == 0x89 && b1[1] == 0xE5 &&
 					len(b2) == 3 && b2[0] == 0x83 && b2[1] == 0xEC {
-					emitOp(visPrologSub)
-					putStackDisp8(&enc, m, st, int8(b2[2]))
-					i += 3
-					continue
+					s.putOp(e, i, visPrologSub)
+					s.putEspAdj(e, int8(b2[2]))
+					s.callStack = 0
+					recordRange(s, i, 3)
+					return 3
 				}
-			}
-			// push $imm32/reloc; call ext; add $imm8, %esp
-			if len(b0) == 5 && b0[0] == 0x68 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+1)) &&
-				len(b1) == 5 && b1[0] == 0xE8 && r1 != nil && r1.Type == ir.RelocPC32 &&
-				r1.Offset == prog.Insns[i+1].Offset+1 && r1.Addend == -4 && sm.progToCompact[r1.SymIdx] >= 0 &&
-				r2 == nil && len(b2) == 3 && b2[0] == 0x83 && b2[1] == 0xC4 {
-				emitOp(visPushI32CallCleanup)
-				var irv immOrReloc
-				if r0 != nil {
-					irv = fillRelocTarget(prog, &sm, r0)
-				} else {
-					irv.lit = binary.LittleEndian.Uint32(b0[1:5])
-				}
-				putImmOrReloc(&enc, m, st, irv, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-				if numCSyms > 1 {
-					enc.putUniform(uint32(sm.progToCompact[r1.SymIdx]), uint32(numCSyms))
-				}
-				putStackDisp8(&enc, m, st, int8(b2[2]))
-				i += 3
-				continue
 			}
 		}
 
@@ -978,307 +649,328 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 		if i+1 < nins && !isTarget[i+1] {
 			r1 := findInsnReloc(prog, i+1)
 			b1 := prog.Insns[i+1].Bytes
-			if r0 == nil && r1 == nil && len(b0) == 1 && b0[0] == 0x55 && len(b1) == 2 && b1[0] == 0x89 && b1[1] == 0xE5 {
-				emitOp(visPrologue)
-				i += 2
-				continue
-			}
-			if r0 == nil && r1 == nil && len(b0) == 1 && b0[0] == 0xC9 && len(b1) == 1 && b1[0] == 0xC3 {
-				emitOp(visEpilogue)
-				i += 2
-				continue
-			}
-			if r0 == nil && r1 == nil && len(b0) == 2 && b0[0] == 0x31 && b0[1] == 0xC0 && len(b1) == 1 && b1[0] == 0xC3 {
-				emitOp(visRetZero)
-				i += 2
-				continue
-			}
-			// push $imm32/reloc; call ext
-			if len(b0) == 5 && b0[0] == 0x68 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+1)) &&
-				len(b1) == 5 && b1[0] == 0xE8 && r1 != nil && r1.Type == ir.RelocPC32 &&
-				r1.Offset == prog.Insns[i+1].Offset+1 && r1.Addend == -4 && sm.progToCompact[r1.SymIdx] >= 0 {
-				emitOp(visPushI32Call)
-				var irv immOrReloc
-				if r0 != nil {
-					irv = fillRelocTarget(prog, &sm, r0)
-				} else {
-					irv.lit = binary.LittleEndian.Uint32(b0[1:5])
+			if r0 == nil && r1 == nil {
+				if len(b0) == 1 && b0[0] == 0x55 && len(b1) == 2 && b1[0] == 0x89 && b1[1] == 0xE5 {
+					s.putOp(e, i, visPrologue)
+					s.callStack = 0
+					recordRange(s, i, 2)
+					return 2
 				}
-				putImmOrReloc(&enc, m, st, irv, 3900, numCSyms, roLen, daLen, bssLen, roStarts)
-				if numCSyms > 1 {
-					enc.putUniform(uint32(sm.progToCompact[r1.SymIdx]), uint32(numCSyms))
+				if len(b0) == 1 && b0[0] == 0xC9 && len(b1) == 1 && b1[0] == 0xC3 {
+					s.putOp(e, i, visEpilogue)
+					s.clearShadowStack()
+					recordRange(s, i, 2)
+					return 2
 				}
-				i += 2
-				continue
-			}
-			if r1 == nil && len(b0) == 5 && b0[0] == 0xE8 && len(b1) == 3 && b1[0] == 0x83 && b1[1] == 0xC4 {
-				if r0 != nil && r0.Type == ir.RelocPC32 && r0.Offset == in0.Offset+1 && r0.Addend == -4 && sm.progToCompact[r0.SymIdx] >= 0 {
-					emitOp(visCallCleanup)
-					enc.putBit(true, 3600)
-					if numCSyms > 1 {
-						enc.putUniform(uint32(sm.progToCompact[r0.SymIdx]), uint32(numCSyms))
-					}
-					putStackDisp8(&enc, m, st, int8(b1[2]))
-					i += 2
-					continue
-				} else if r0 == nil {
-					toff := uint32(int32(in0.Offset+5) + int32(binary.LittleEndian.Uint32(b0[1:5])))
-					if tidx := findInsnByOff(prog, toff); tidx >= 0 {
-						emitOp(visCallCleanup)
-						enc.putBit(false, 3600)
-						putDelta(&enc, m, st, int32(tidx-i))
-						putStackDisp8(&enc, m, st, int8(b1[2]))
-						i += 2
-						continue
-					}
+				if len(b0) == 2 && b0[0] == 0x31 && b0[1] == 0xC0 && len(b1) == 1 && b1[0] == 0xC3 {
+					s.putOp(e, i, visRetZero)
+					s.clearShadowStack()
+					recordRange(s, i, 2)
+					return 2
+				}
+				if len(b0) == 1 && b0[0] == 0x56 && len(b1) == 1 && b1[0] == 0x57 {
+					s.putOp(e, i, visPushCalleeSave)
+					s.putSubBit(e, 0, false)
+					s.pushShadowReg(6)
+					s.pushShadowReg(7)
+					recordRange(s, i, 2)
+					return 2
 				}
 			}
-			// cmpl $imm8, %r; jcc target
+			if irv0, ok0 := matchPushI32(i); ok0 {
+				if csym, ok1 := matchExtCall(i + 1); ok1 {
+					s.putOp(e, i, visPushI32Call)
+					s.putImmOrReloc(e, irv0, 3900)
+					s.putCallSym(e, csym)
+					s.addCallStack(4)
+					recordRange(s, i, 2)
+					return 2
+				}
+			}
+			if d8, ok1 := matchAddEsp(i + 1); ok1 {
+				if csym, ok0 := matchExtCall(i); ok0 {
+					s.putOp(e, i, visCallCleanup)
+					s.putSubBit(e, 2, true)
+					s.putCallSym(e, csym)
+					s.putCallCleanupAdj(e, d8, 0)
+					recordRange(s, i, 2)
+					return 2
+				} else if isBranch[i] && brKinds[i] == decBrCall {
+					s.putOp(e, i, visCallCleanup)
+					s.putSubBit(e, 2, false)
+					s.putBranchTarget(e, 3, i, brTgts[i])
+					s.putCallCleanupAdj(e, d8, 0)
+					recordRange(s, i, 2)
+					return 2
+				}
+			}
 			if r0 == nil && len(b0) == 3 && b0[0] == 0x83 && (b0[1]&0xF8) == 0xF8 {
 				if cc, tidx, ok := matchJcc(i + 1); ok {
-					emitOp(visCmpI8RJcc)
-					emitReg(2, int(b0[1]&7))
-					putS32(&enc, m, st, int32(int8(b0[2])))
-					emitCC(cc)
-					putDelta(&enc, m, st, int32(tidx-(i+1)))
-					i += 2
-					continue
+					s.putOp(e, i, visCmpI8RJcc)
+					s.putReg(e, regCtxAluDst, int(b0[1]&7))
+					s.putImm8(e, int8(b0[2]))
+					s.putCC(e, 1, cc)
+					s.putBranchTarget(e, 1, i+1, tidx)
+					s.callStack = 0
+					recordRange(s, i, 2)
+					return 2
 				}
 			}
-			// testl %r, %r; jcc target
+			if r0 == nil && len(b0) == 2 && b0[0] == 0x39 && (b0[1]&0xC0) == 0xC0 {
+				if cc, tidx, ok := matchJcc(i + 1); ok {
+					r1 := int((b0[1] >> 3) & 7)
+					s.putOp(e, i, visCmpRRJcc)
+					s.putReg(e, regCtxAluDst, r1)
+					s.putRegPartnerDiff(e, regCtxPartner, int(b0[1]&7), r1)
+					s.putCC(e, 1, cc)
+					s.putBranchTarget(e, 1, i+1, tidx)
+					s.callStack = 0
+					recordRange(s, i, 2)
+					return 2
+				}
+			}
+			if len(b0) >= 2 && (b0[0] == 0x3B || b0[0] == 0x39) {
+				if mo, okM := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); okM && 1+mo.byteLen == len(b0) {
+					if cc, tidx, ok := matchJcc(i + 1); ok {
+						s.putOp(e, i, visCmpMemRJcc)
+						s.putSubBit(e, 4, b0[0] == 0x3B)
+						s.putReg(e, regCtxAluDst, int((b0[1]>>3)&7))
+						s.putMemOp(e, 1, mo)
+						s.putCC(e, 1, cc)
+						s.putBranchTarget(e, 1, i+1, tidx)
+						s.callStack = 0
+						recordRange(s, i, 2)
+						return 2
+					}
+				}
+			}
 			if r0 == nil && len(b0) == 2 && b0[0] == 0x85 && (b0[1]&0xC0) == 0xC0 && ((b0[1]>>3)&7) == (b0[1]&7) {
 				if cc, tidx, ok := matchJcc(i + 1); ok {
-					emitOp(visTestSelfJcc)
-					emitReg(2, int(b0[1]&7))
-					emitCC(cc)
-					putDelta(&enc, m, st, int32(tidx-(i+1)))
-					i += 2
-					continue
+					s.putOp(e, i, visTestSelfJcc)
+					s.putReg(e, regCtxZeroTest, int(b0[1]&7))
+					s.putCC(e, 0, cc)
+					s.putBranchTarget(e, 1, i+1, tidx)
+					s.callStack = 0
+					recordRange(s, i, 2)
+					return 2
 				}
 			}
-			// incl/decl %r; jcc target
 			if r0 == nil && len(b0) == 1 && b0[0] >= 0x40 && b0[0] <= 0x4F {
 				if cc, tidx, ok := matchJcc(i + 1); ok {
-					emitOp(visIncDecJcc)
-					enc.putBit(b0[0] >= 0x48, 2800)
-					emitReg(0, int(b0[0]&7))
-					emitCC(cc)
-					putDelta(&enc, m, st, int32(tidx-(i+1)))
-					i += 2
-					continue
+					s.putOp(e, i, visIncDecJcc)
+					s.putSubBit(e, 5, b0[0] >= 0x48)
+					s.putReg(e, regCtxIncDec, int(b0[0]&7))
+					s.putCC(e, 0, cc)
+					s.putBranchTarget(e, 1, i+1, tidx)
+					s.callStack = 0
+					recordRange(s, i, 2)
+					return 2
+				}
+			}
+		}
+
+		// Cost-gated exact 1-instruction MRU repeat (visRepeat1)
+		if allowRepeat && !isBranch[i] && (len(b0) >= 2 || r0 != nil) {
+			if mruIdx := s.findCachedInsn(cachedInsns[i]); mruIdx >= 0 {
+				dRep := newACDryEncoder()
+				sRep := s.clone()
+				sRep.putOp(&dRep, i, visRepeat1)
+				putMRUIndex(&dRep, mruIdx, len(sRep.insnMRU))
+
+				dNorm := newACDryEncoder()
+				sNorm := s.clone()
+				encodeStep(&dNorm, sNorm, i, false, false)
+
+				if dRep.dryBits+0.15 < dNorm.dryBits {
+					s.putOp(e, i, visRepeat1)
+					putMRUIndex(e, mruIdx, len(s.insnMRU))
+					s.callStack = 0
+					recordRange(s, i, 1)
+					return 1
 				}
 			}
 		}
 
 		// Single-instruction VIS opcodes
 		if r0 == nil && len(b0) == 1 && b0[0] == 0xC3 {
-			emitOp(visRet)
-			i++
-			continue
-		}
-		if r0 == nil && len(b0) == 1 && b0[0] == 0xC9 {
-			emitOp(visLeave)
-			i++
-			continue
-		}
-		if r0 == nil && len(b0) == 1 && b0[0] == 0x99 {
-			emitOp(visCltd)
-			i++
-			continue
+			s.putOp(e, i, visRet)
+			s.clearShadowStack()
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 2 && b0[0] == 0xCD && b0[1] == 0x80 {
-			emitOp(visInt80)
-			i++
-			continue
+			s.putOp(e, i, visInt80)
+			s.callStack = 0
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 1 && b0[0] >= 0x50 && b0[0] <= 0x57 {
-			emitOp(visPushR)
-			emitReg(0, int(b0[0]-0x50))
-			i++
-			continue
+			r := int(b0[0] - 0x50)
+			s.putOp(e, i, visPushR)
+			s.putReg(e, regCtxPushPop, r)
+			s.pushShadowReg(r)
+			s.addCallStack(4)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 1 && b0[0] >= 0x58 && b0[0] <= 0x5F {
-			emitOp(visPopR)
-			emitReg(0, int(b0[0]-0x58))
-			i++
-			continue
+			s.putOp(e, i, visPopR)
+			s.putPopReg(e, int(b0[0]-0x58))
+			s.addCallStack(-4)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 1 && b0[0] >= 0x40 && b0[0] <= 0x4F {
-			emitOp(visIncDecR)
-			enc.putBit(b0[0] >= 0x48, 1400)
-			emitReg(0, int(b0[0]&7))
-			i++
-			continue
+			s.putOp(e, i, visIncDecR)
+			s.putSubBit(e, 6, b0[0] >= 0x48)
+			s.putReg(e, regCtxIncDec, int(b0[0]&7))
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 2 && b0[0] == 0x6A {
-			emitOp(visPushI8)
-			putS32(&enc, m, st, int32(int8(b0[1])))
-			i++
-			continue
+			s.putOp(e, i, visPushI8)
+			s.putImm8(e, int8(b0[1]))
+			s.addCallStack(4)
+			recordRange(s, i, 1)
+			return 1
 		}
-		if len(b0) == 5 && b0[0] == 0x68 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+1)) {
-			emitOp(visPushI32)
-			var irv immOrReloc
-			if r0 != nil {
-				irv = fillRelocTarget(prog, &sm, r0)
-			} else {
-				irv.lit = binary.LittleEndian.Uint32(b0[1:5])
-			}
-			putImmOrReloc(&enc, m, st, irv, 3800, numCSyms, roLen, daLen, bssLen, roStarts)
-			i++
-			continue
+		if irv, ok := matchPushI32(i); ok {
+			s.putOp(e, i, visPushI32)
+			s.putImmOrReloc(e, irv, 3800)
+			s.addCallStack(4)
+			recordRange(s, i, 1)
+			return 1
 		}
-		if r0 == nil && len(b0) == 3 && b0[0] == 0xFF && b0[1] == 0x75 {
-			emitOp(visPushEbp)
-			putStackDisp8(&enc, m, st, int8(b0[2]))
-			i++
-			continue
-		}
-		if len(b0) == 6 && b0[0] == 0xFF && b0[1] == 0x35 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+2)) {
-			emitOp(visPushAbs)
-			var irv immOrReloc
-			if r0 != nil {
-				irv = fillRelocTarget(prog, &sm, r0)
-			} else {
-				irv.lit = binary.LittleEndian.Uint32(b0[2:6])
-			}
-			putImmOrReloc(&enc, m, st, irv, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-			i++
-			continue
+		if irv, ok := matchPushAbs(i); ok {
+			s.putOp(e, i, visPushAbs)
+			s.putImmOrReloc(e, irv, 3950)
+			s.addCallStack(4)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if len(b0) == 5 && b0[0] >= 0xB8 && b0[0] <= 0xBF && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+1)) {
-			emitOp(visMovI32R)
-			emitReg(1, int(b0[0]-0xB8))
+			s.putOp(e, i, visMovI32R)
+			s.putReg(e, regCtxMovI32, int(b0[0]-0xB8))
 			var irv immOrReloc
 			if r0 != nil {
 				irv = fillRelocTarget(prog, &sm, r0)
 			} else {
 				irv.lit = binary.LittleEndian.Uint32(b0[1:5])
 			}
-			putImmOrReloc(&enc, m, st, irv, 1600, numCSyms, roLen, daLen, bssLen, roStarts)
-			i++
-			continue
+			s.putImmOrReloc(e, irv, 1600)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 2 && b0[0] == 0x89 && (b0[1]&0xC0) == 0xC0 {
-			emitOp(visMovRR)
-			emitReg(1, int((b0[1]>>3)&7))
-			emitReg(3, int(b0[1]&7))
-			i++
-			continue
+			r1 := int((b0[1] >> 3) & 7)
+			s.putOp(e, i, visMovRR)
+			s.putReg(e, regCtxMovSrc, r1)
+			s.putRegPartnerDiff(e, regCtxPartner, int(b0[1]&7), r1)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 3 && b0[0] == 0x8B && (b0[1]&0xC7) == 0x45 {
-			emitOp(visMovEbpR)
-			emitReg(1, int((b0[1]>>3)&7))
-			putStackDisp8(&enc, m, st, int8(b0[2]))
-			i++
-			continue
-		}
-		if r0 == nil && len(b0) == 3 && b0[0] == 0x89 && (b0[1]&0xC7) == 0x45 {
-			emitOp(visMovREbp)
-			emitReg(1, int((b0[1]>>3)&7))
-			putStackDisp8(&enc, m, st, int8(b0[2]))
-			i++
-			continue
-		}
-		if r0 == nil && ((len(b0) == 3 && b0[0] == 0x8B && (b0[1]&0xC7) == 0x04 && b0[2] == 0x24) ||
-			(len(b0) == 4 && b0[0] == 0x8B && (b0[1]&0xC7) == 0x44 && b0[2] == 0x24)) {
-			emitOp(visMovEspR)
-			emitReg(1, int((b0[1]>>3)&7))
-			var d8 int8
-			if len(b0) == 4 {
-				d8 = int8(b0[3])
-			}
-			putStackDisp8(&enc, m, st, d8)
-			i++
-			continue
-		}
-		if r0 == nil && ((len(b0) == 3 && b0[0] == 0x89 && (b0[1]&0xC7) == 0x04 && b0[2] == 0x24) ||
-			(len(b0) == 4 && b0[0] == 0x89 && (b0[1]&0xC7) == 0x44 && b0[2] == 0x24)) {
-			emitOp(visMovREsp)
-			emitReg(1, int((b0[1]>>3)&7))
-			var d8 int8
-			if len(b0) == 4 {
-				d8 = int8(b0[3])
-			}
-			putStackDisp8(&enc, m, st, d8)
-			i++
-			continue
+			s.putOp(e, i, visMovEbpR)
+			s.putReg(e, regCtxMovDst, int((b0[1]>>3)&7))
+			s.putEbpDisp(e, int8(b0[2]))
+			recordRange(s, i, 1)
+			return 1
 		}
 		if (len(b0) == 5 && b0[0] == 0xA1 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+1))) ||
 			(len(b0) == 6 && b0[0] == 0x8B && (b0[1]&0xC7) == 0x05 && ((b0[1]>>3)&7) != 0 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+2))) {
-			emitOp(visMovAbsR)
+			s.putOp(e, i, visMovAbsR)
 			r := 0
 			off := 1
 			if b0[0] != 0xA1 {
 				r = int((b0[1] >> 3) & 7)
 				off = 2
 			}
-			emitReg(1, r)
+			s.putReg(e, regCtxMovDst, r)
 			var irv immOrReloc
 			if r0 != nil {
 				irv = fillRelocTarget(prog, &sm, r0)
 			} else {
 				irv.lit = binary.LittleEndian.Uint32(b0[off : off+4])
 			}
-			putImmOrReloc(&enc, m, st, irv, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-			i++
-			continue
+			s.putImmOrReloc(e, irv, 3950)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if (len(b0) == 5 && b0[0] == 0xA3 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+1))) ||
 			(len(b0) == 6 && b0[0] == 0x89 && (b0[1]&0xC7) == 0x05 && ((b0[1]>>3)&7) != 0 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+2))) {
-			emitOp(visMovRAbs)
+			s.putOp(e, i, visMovRAbs)
 			r := 0
 			off := 1
 			if b0[0] != 0xA3 {
 				r = int((b0[1] >> 3) & 7)
 				off = 2
 			}
-			emitReg(1, r)
+			s.putReg(e, regCtxMovSrc, r)
 			var irv immOrReloc
 			if r0 != nil {
 				irv = fillRelocTarget(prog, &sm, r0)
 			} else {
 				irv.lit = binary.LittleEndian.Uint32(b0[off : off+4])
 			}
-			putImmOrReloc(&enc, m, st, irv, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-			i++
-			continue
+			s.putImmOrReloc(e, irv, 3950)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 2 && b0[0] == 0x31 && (b0[1]&0xC0) == 0xC0 && ((b0[1]>>3)&7) == (b0[1]&7) {
-			emitOp(visZeroReg)
-			emitReg(2, int(b0[1]&7))
-			i++
-			continue
+			s.putOp(e, i, visZeroReg)
+			s.putReg(e, regCtxZeroTest, int(b0[1]&7))
+			recordRange(s, i, 1)
+			return 1
 		}
-		if r0 == nil && len(b0) == 2 && b0[0] == 0x85 && (b0[1]&0xC0) == 0xC0 && ((b0[1]>>3)&7) == (b0[1]&7) {
-			emitOp(visTestSelf)
-			emitReg(2, int(b0[1]&7))
-			i++
-			continue
+		if r0 == nil && len(b0) == 2 && b0[0] == 0x85 && (b0[1]&0xC0) == 0xC0 {
+			s.putOp(e, i, visTestRR)
+			s.putSubBit(e, 7, false)
+			s.putReg(e, regCtxZeroTest, int((b0[1]>>3)&7))
+			s.putRegPartner(e, regCtxPartner, int(b0[1]&7), -1)
+			recordRange(s, i, 1)
+			return 1
+		}
+		if r0 == nil && ((len(b0) == 5 && b0[0] == 0xA9) || (len(b0) == 6 && b0[0] == 0xF7 && (b0[1]&0xF8) == 0xC0 && (b0[1]&7) != 0)) {
+			s.putOp(e, i, visTestRR)
+			s.putSubBit(e, 7, true)
+			r := 0
+			off := 1
+			if b0[0] == 0xF7 {
+				r = int(b0[1] & 7)
+				off = 2
+			}
+			s.putReg(e, regCtxAluDst, r)
+			s.putImm32(e, int32(binary.LittleEndian.Uint32(b0[off:off+4])))
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 3 && b0[0] == 0x83 && b0[1] == 0xEC {
-			emitOp(visSubEspI8)
-			putStackDisp8(&enc, m, st, int8(b0[2]))
-			i++
-			continue
+			d8 := int8(b0[2])
+			s.putOp(e, i, visSubEspI8)
+			s.putEspAdj(e, d8)
+			if d8 > 0 {
+				s.addCallStack(int(d8))
+			}
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 3 && b0[0] == 0x83 && b0[1] == 0xC4 {
-			emitOp(visAddEspI8)
-			putStackDisp8(&enc, m, st, int8(b0[2]))
-			i++
-			continue
+			s.putOp(e, i, visAddEspI8)
+			s.putCallCleanupAdj(e, int8(b0[2]), 0)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 3 && b0[0] == 0x83 && (b0[1]&0xC0) == 0xC0 {
-			emitOp(visAluI8R)
-			emitAlu(int((b0[1] >> 3) & 7))
-			emitReg(2, int(b0[1]&7))
-			putS32(&enc, m, st, int32(int8(b0[2])))
-			i++
-			continue
+			s.putOp(e, i, visAluI8R)
+			s.putAlu(e, 0, int((b0[1]>>3)&7))
+			s.putReg(e, regCtxAluDst, int(b0[1]&7))
+			s.putImm8(e, int8(b0[2]))
+			recordRange(s, i, 1)
+			return 1
 		}
 		if (len(b0) == 5 && (b0[0]&0xC7) == 0x05 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+1))) ||
 			(len(b0) == 6 && b0[0] == 0x81 && (b0[1]&0xC0) == 0xC0 && (b0[1]&7) != 0 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+2))) {
-			emitOp(visAluI32R)
+			s.putOp(e, i, visAluI32R)
 			alu := int((b0[0] >> 3) & 7)
 			reg := 0
 			off := 1
@@ -1287,142 +979,130 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 				reg = int(b0[1] & 7)
 				off = 2
 			}
-			emitAlu(alu)
-			emitReg(2, reg)
+			s.putAlu(e, 1, alu)
+			s.putReg(e, regCtxAluDst, reg)
 			var irv immOrReloc
 			if r0 != nil {
 				irv = fillRelocTarget(prog, &sm, r0)
 			} else {
 				irv.lit = binary.LittleEndian.Uint32(b0[off : off+4])
 			}
-			putImmOrReloc(&enc, m, st, irv, 600, numCSyms, roLen, daLen, bssLen, roStarts)
-			i++
-			continue
+			s.putImmOrReloc(e, irv, 600)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 2 && (b0[0]&0xC7) == 0x01 && (b0[1]&0xC0) == 0xC0 {
-			emitOp(visAluRR)
-			emitAlu(int((b0[0] >> 3) & 7))
-			emitReg(2, int((b0[1]>>3)&7))
-			emitReg(3, int(b0[1]&7))
-			i++
-			continue
+			alu := int((b0[0] >> 3) & 7)
+			r1 := int((b0[1] >> 3) & 7)
+			r2 := int(b0[1] & 7)
+			s.putOp(e, i, visAluRR)
+			s.putAlu(e, 2, alu)
+			s.putReg(e, regCtxAluDst, r1)
+			excl := -1
+			if alu == 6 {
+				excl = r1
+			}
+			s.putRegPartner(e, regCtxPartner, r2, excl)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if len(b0) == 6 && (b0[0]&0xC7) == 0x03 && (b0[1]&0xC7) == 0x05 && (r0 == nil || (r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+2)) {
-			emitOp(visAluAbsR)
-			emitAlu(int((b0[0] >> 3) & 7))
-			emitReg(2, int((b0[1]>>3)&7))
+			s.putOp(e, i, visAluAbsR)
+			s.putAlu(e, 2, int((b0[0]>>3)&7))
+			s.putReg(e, regCtxAluDst, int((b0[1]>>3)&7))
 			var irv immOrReloc
 			if r0 != nil {
 				irv = fillRelocTarget(prog, &sm, r0)
 			} else {
 				irv.lit = binary.LittleEndian.Uint32(b0[2:6])
 			}
-			putImmOrReloc(&enc, m, st, irv, 3950, numCSyms, roLen, daLen, bssLen, roStarts)
-			i++
-			continue
+			s.putImmOrReloc(e, irv, 3950)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 2 && b0[0] == 0xF7 && (b0[1]&0xC0) == 0xC0 && ((b0[1]>>3)&7) >= 2 {
-			emitOp(visUnaryShiftR)
-			enc.putBit(false, 2048)
-			enc.putUniform(uint32(((b0[1]>>3)&7)-2), 6)
-			emitReg(2, int(b0[1]&7))
-			i++
-			continue
+			ext := int((b0[1]>>3)&7) - 2
+			s.putOp(e, i, visUnaryShiftR)
+			s.putSubBit(e, 8, false)
+			if s.st != nil {
+				s.st.UnaryReg[ext]++
+			}
+			e.putCDF(ext, m.UnaryRegCDF[:])
+			s.putReg(e, regCtxAluDst, int(b0[1]&7))
+			recordRange(s, i, 1)
+			return 1
 		}
-		if r0 == nil && ((len(b0) == 2 && b0[0] == 0xD1 && (b0[1]&0xC0) == 0xC0) ||
+		if r0 == nil && ((len(b0) == 2 && (b0[0] == 0xD1 || b0[0] == 0xD3) && (b0[1]&0xC0) == 0xC0) ||
 			(len(b0) == 3 && b0[0] == 0xC1 && (b0[1]&0xC0) == 0xC0)) {
-			emitOp(visUnaryShiftR)
-			enc.putBit(true, 2048)
-			enc.putUniform(uint32((b0[1]>>3)&7), 8)
-			emitReg(2, int(b0[1]&7))
-			cnt := uint32(1)
-			if b0[0] == 0xC1 {
-				cnt = uint32(b0[2])
+			ext := int((b0[1] >> 3) & 7)
+			s.putOp(e, i, visUnaryShiftR)
+			s.putSubBit(e, 8, true)
+			if s.st != nil {
+				s.st.ShiftOp[ext]++
 			}
-			putU32Small(&enc, m, st, cnt)
-			i++
-			continue
-		}
-		if len(b0) == 5 && b0[0] == 0xE8 {
-			if r0 != nil && r0.Type == ir.RelocPC32 && r0.Offset == in0.Offset+1 && r0.Addend == -4 && sm.progToCompact[r0.SymIdx] >= 0 {
-				emitOp(visCall)
-				enc.putBit(true, 3600)
-				if numCSyms > 1 {
-					enc.putUniform(uint32(sm.progToCompact[r0.SymIdx]), uint32(numCSyms))
+			e.putCDF(ext, m.ShiftOpCDF[:])
+			s.putReg(e, regCtxAluDst, int(b0[1]&7))
+			isCL := b0[0] == 0xD3
+			s.putSubBit(e, 9, isCL)
+			if !isCL {
+				cnt := uint32(1)
+				if b0[0] == 0xC1 {
+					cnt = uint32(b0[2])
 				}
-				i++
-				continue
-			} else if r0 == nil {
-				toff := uint32(int32(in0.Offset+5) + int32(binary.LittleEndian.Uint32(b0[1:5])))
-				if tidx := findInsnByOff(prog, toff); tidx >= 0 {
-					emitOp(visCall)
-					enc.putBit(false, 3600)
-					putDelta(&enc, m, st, int32(tidx-i))
-					i++
-					continue
-				}
+				putU32Ctx(e, m, s.st, intCtxSmall, cnt, 255)
 			}
+			recordRange(s, i, 1)
+			return 1
 		}
-		if r0 == nil && ((len(b0) == 2 && b0[0] == 0xEB) || (len(b0) == 5 && b0[0] == 0xE9)) {
-			var toff uint32
-			if len(b0) == 2 {
-				toff = uint32(int32(in0.Offset+2) + int32(int8(b0[1])))
-			} else {
-				toff = uint32(int32(in0.Offset+5) + int32(binary.LittleEndian.Uint32(b0[1:5])))
-			}
-			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
-				emitOp(visJmp)
-				putDelta(&enc, m, st, int32(tidx-i))
-				i++
-				continue
-			}
+		// Calls & local branches
+		if csym, ok := matchExtCall(i); ok {
+			s.putOp(e, i, visCall)
+			s.putSubBit(e, 3, true)
+			s.putCallSym(e, csym)
+			recordRange(s, i, 1)
+			return 1
 		}
-		if r0 == nil && ((len(b0) == 2 && b0[0] >= 0x70 && b0[0] <= 0x7F) ||
-			(len(b0) == 6 && b0[0] == 0x0F && b0[1] >= 0x80 && b0[1] <= 0x8F)) {
-			cc := int(b0[0] - 0x70)
-			var toff uint32
-			if len(b0) == 2 {
-				toff = uint32(int32(in0.Offset+2) + int32(int8(b0[1])))
-			} else {
-				cc = int(b0[1] - 0x80)
-				toff = uint32(int32(in0.Offset+6) + int32(binary.LittleEndian.Uint32(b0[2:6])))
+		if isBranch[i] {
+			switch brKinds[i] {
+			case decBrCall:
+				s.putOp(e, i, visCall)
+				s.putSubBit(e, 3, false)
+				s.putBranchTarget(e, 3, i, brTgts[i])
+			case decBrJmp:
+				s.putOp(e, i, visJmp)
+				s.putBranchTarget(e, 0, i, brTgts[i])
+				s.callStack = 0
+			case decBrJcc:
+				s.putOp(e, i, visJcc)
+				s.putCC(e, 2, int(brSubs[i]))
+				s.putBranchTarget(e, 1, i, brTgts[i])
+				s.callStack = 0
+			case decBrLoop:
+				s.putOp(e, i, visLoop)
+				e.putUniform(uint32(brSubs[i]), 4)
+				s.putBranchTarget(e, 2, i, brTgts[i])
+				s.callStack = 0
 			}
-			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
-				emitOp(visJcc)
-				emitCC(cc)
-				putDelta(&enc, m, st, int32(tidx-i))
-				i++
-				continue
-			}
-		}
-		if r0 == nil && len(b0) == 2 && b0[0] >= 0xE0 && b0[0] <= 0xE3 {
-			toff := uint32(int32(in0.Offset+2) + int32(int8(b0[1])))
-			if tidx := findInsnByOff(prog, toff); tidx >= 0 {
-				emitOp(visLoop)
-				enc.putUniform(uint32(b0[0]-0xE0), 4)
-				putDelta(&enc, m, st, int32(tidx-i))
-				i++
-				continue
-			}
+			return 1
 		}
 
-		// Expanded VIS opcodes (39..46)
+		// Memory operand instructions
 		if b0[0] == 0x8B {
 			if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen == len(b0) {
-				emitOp(visMovMemR)
-				emitReg(1, int((b0[1]>>3)&7))
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				i++
-				continue
+				s.putOp(e, i, visMovMemR)
+				s.putReg(e, regCtxMovDst, int((b0[1]>>3)&7))
+				s.putMemOp(e, 0, mo)
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 		if b0[0] == 0x89 {
 			if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen == len(b0) {
-				emitOp(visMovRMem)
-				emitReg(1, int((b0[1]>>3)&7))
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				i++
-				continue
+				s.putOp(e, i, visMovRMem)
+				s.putReg(e, regCtxMovSrc, int((b0[1]>>3)&7))
+				s.putMemOp(e, 0, mo)
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 		if b0[0] == 0xC7 && len(b0) >= 6 && ((b0[1]>>3)&7) == 0 {
@@ -1430,17 +1110,17 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 				immPos := 1 + mo.byteLen
 				relOnImm := r0 != nil && r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+uint32(immPos)
 				if r0 == nil || relOnImm || mo.disp32.isReloc {
-					emitOp(visMovI32Mem)
-					putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
+					s.putOp(e, i, visMovI32Mem)
+					s.putMemOp(e, 0, mo)
 					var irv immOrReloc
 					if relOnImm {
 						irv = fillRelocTarget(prog, &sm, r0)
 					} else {
 						irv.lit = binary.LittleEndian.Uint32(b0[immPos : immPos+4])
 					}
-					putImmOrReloc(&enc, m, st, irv, 600, numCSyms, roLen, daLen, bssLen, roStarts)
-					i++
-					continue
+					s.putImmOrReloc(e, irv, 600)
+					recordRange(s, i, 1)
+					return 1
 				}
 			}
 		}
@@ -1454,12 +1134,16 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 				if immPos+immSz == len(b0) {
 					relOnImm := r0 != nil && immSz == 4 && r0.Type == ir.Reloc32 && r0.Offset == in0.Offset+uint32(immPos)
 					if r0 == nil || relOnImm || mo.disp32.isReloc {
-						emitOp(visAluIMem)
-						emitAlu(int((b0[1] >> 3) & 7))
-						enc.putBit(immSz == 1, 2048)
-						putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
+						s.putOp(e, i, visAluIMem)
+						s.putSubBit(e, 10, immSz == 1)
 						if immSz == 1 {
-							putS32(&enc, m, st, int32(int8(b0[immPos])))
+							s.putAlu(e, 0, int((b0[1]>>3)&7))
+						} else {
+							s.putAlu(e, 1, int((b0[1]>>3)&7))
+						}
+						s.putMemOp(e, 1, mo)
+						if immSz == 1 {
+							s.putImm8(e, int8(b0[immPos]))
 						} else {
 							var irv immOrReloc
 							if relOnImm {
@@ -1467,31 +1151,58 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 							} else {
 								irv.lit = binary.LittleEndian.Uint32(b0[immPos : immPos+4])
 							}
-							putImmOrReloc(&enc, m, st, irv, 600, numCSyms, roLen, daLen, bssLen, roStarts)
+							s.putImmOrReloc(e, irv, 600)
 						}
-						i++
-						continue
+						recordRange(s, i, 1)
+						return 1
 					}
 				}
 			}
 		}
-		if (b0[0] & 0xC7) == 0x03 {
+		if (b0[0]&0xC7) == 0x03 || (b0[0]&0xC7) == 0x01 {
 			if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen == len(b0) {
-				emitOp(visAluMemR)
-				emitAlu(int((b0[0] >> 3) & 7))
-				emitReg(2, int((b0[1]>>3)&7))
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				i++
-				continue
+				s.putOp(e, i, visAluMem)
+				s.putSubBit(e, 11, (b0[0]&2) != 0)
+				s.putAlu(e, 2, int((b0[0]>>3)&7))
+				s.putReg(e, regCtxAluDst, int((b0[1]>>3)&7))
+				s.putMemOp(e, 1, mo)
+				recordRange(s, i, 1)
+				return 1
+			}
+		}
+		if len(b0) >= 2 {
+			uid := -1
+			for k, row := range unaryMemTbl {
+				if b0[0] == row[0] && ((b0[1]>>3)&7) == row[1] {
+					uid = k
+					break
+				}
+			}
+			if uid >= 0 {
+				if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen == len(b0) {
+					s.putOp(e, i, visUnaryMem)
+					if s.st != nil {
+						s.st.UnaryMem[uid]++
+					}
+					e.putCDF(uid, m.UnaryMemCDF[:])
+					s.putMemOp(e, 3, mo)
+					if uid == 8 {
+						s.addCallStack(4)
+					} else if uid == 9 {
+						s.addCallStack(-4)
+					}
+					recordRange(s, i, 1)
+					return 1
+				}
 			}
 		}
 		if b0[0] == 0x8D {
 			if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen == len(b0) {
-				emitOp(visLeaMemR)
-				emitReg(1, int((b0[1]>>3)&7))
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				i++
-				continue
+				s.putOp(e, i, visLeaMemR)
+				s.putReg(e, regCtxMovDst, int((b0[1]>>3)&7))
+				s.putMemOp(e, 2, mo)
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 		if len(b0) >= 2 {
@@ -1504,11 +1215,14 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 			}
 			if xid >= 0 {
 				if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen == len(b0) {
-					emitOp(visX87Mem)
-					enc.putUniform(uint32(xid), 5)
-					putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-					i++
-					continue
+					s.putOp(e, i, visX87Mem)
+					if s.st != nil {
+						s.st.X87[xid]++
+					}
+					e.putCDF(xid, m.X87CDF[:])
+					s.putMemOp(e, 3, mo)
+					recordRange(s, i, 1)
+					return 1
 				}
 			}
 		}
@@ -1532,30 +1246,35 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 			if sid >= 0 {
 				modrm := b0[modrmP]
 				if r0 == nil && (modrm&0xC0) == 0xC0 && modrmP+1 == len(b0) {
-					emitOp(visSSEOp)
-					enc.putUniform(uint32(sid), uint32(len(sseTbl)))
-					enc.putBit(true, 2048)
-					enc.putUniform(uint32((modrm>>3)&7), 8)
-					enc.putUniform(uint32(modrm&7), 8)
-					i++
-					continue
+					s.putOp(e, i, visSSEOp)
+					if s.st != nil {
+						s.st.SSE[sid]++
+					}
+					e.putCDF(sid, m.SSECDF[:])
+					s.putSubBit(e, 12, true)
+					s.putXmmReg(e, int((modrm>>3)&7))
+					s.putXmmReg(e, int(modrm&7))
+					recordRange(s, i, 1)
+					return 1
 				}
 				if mo, ok := parseMemOp(b0[modrmP:], in0.Offset, modrmP, r0, prog, &sm); ok && modrmP+mo.byteLen == len(b0) {
-					emitOp(visSSEOp)
-					enc.putUniform(uint32(sid), uint32(len(sseTbl)))
-					enc.putBit(false, 2048)
-					enc.putUniform(uint32((modrm>>3)&7), 8)
-					putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-					i++
-					continue
+					s.putOp(e, i, visSSEOp)
+					if s.st != nil {
+						s.st.SSE[sid]++
+					}
+					e.putCDF(sid, m.SSECDF[:])
+					s.putSubBit(e, 12, false)
+					s.putXmmReg(e, int((modrm>>3)&7))
+					s.putMemOp(e, 3, mo)
+					recordRange(s, i, 1)
+					return 1
 				}
 			}
 		}
 
-		// Extended VIS opcodes (54..57) covering frequent former visRaw instructions
-		// 54: movzbl / movzwl / movsbl / movswl (0F B6 / B7 / BE / BF)
+		// movzbl / movzwl / movsbl / movswl
 		if len(b0) >= 3 && b0[0] == 0x0F && (b0[1] == 0xB6 || b0[1] == 0xB7 || b0[1] == 0xBE || b0[1] == 0xBF) {
-			kind := uint32(0)
+			kind := 0
 			switch b0[1] {
 			case 0xB7:
 				kind = 1
@@ -1565,154 +1284,199 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 				kind = 3
 			}
 			if r0 == nil && len(b0) == 3 && (b0[2]&0xC0) == 0xC0 {
-				emitOp(visMovzxSx)
-				enc.putUniform(kind, 4)
-				enc.putBit(true, 1600)
-				emitReg(1, int((b0[2]>>3)&7))
-				emitReg(3, int(b0[2]&7))
-				i++
-				continue
+				s.putOp(e, i, visMovzxSx)
+				if s.st != nil {
+					s.st.Movzx[kind]++
+				}
+				e.putCDF(kind, m.MovzxCDF[:])
+				s.putSubBit(e, 13, true)
+				s.putReg(e, regCtxMovDst, int((b0[2]>>3)&7))
+				s.putRegNoUpdate(e, regCtxPartner, int(b0[2]&7), -1)
+				recordRange(s, i, 1)
+				return 1
 			}
 			if mo, ok := parseMemOp(b0[2:], in0.Offset, 2, r0, prog, &sm); ok && 2+mo.byteLen == len(b0) {
-				emitOp(visMovzxSx)
-				enc.putUniform(kind, 4)
-				enc.putBit(false, 1600)
-				emitReg(1, int((b0[2]>>3)&7))
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				i++
-				continue
+				s.putOp(e, i, visMovzxSx)
+				if s.st != nil {
+					s.st.Movzx[kind]++
+				}
+				e.putCDF(kind, m.MovzxCDF[:])
+				s.putSubBit(e, 13, false)
+				s.putReg(e, regCtxMovDst, int((b0[2]>>3)&7))
+				s.putMemOp(e, 2, mo)
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
-		// 55: imull (0F AF / 6B / 69)
+		// imull
 		if len(b0) >= 3 && b0[0] == 0x0F && b0[1] == 0xAF {
 			if r0 == nil && len(b0) == 3 && (b0[2]&0xC0) == 0xC0 {
-				emitOp(visImul)
-				enc.putUniform(0, 3) // 0F AF
-				enc.putBit(true, 2048)
-				emitReg(2, int((b0[2]>>3)&7))
-				emitReg(3, int(b0[2]&7))
-				i++
-				continue
+				s.putOp(e, i, visImul)
+				if s.st != nil {
+					s.st.Imul[0]++
+				}
+				e.putCDF(0, m.ImulCDF[:])
+				e.putBit(true, 2048)
+				s.putReg(e, regCtxAluDst, int((b0[2]>>3)&7))
+				s.putRegPartner(e, regCtxPartner, int(b0[2]&7), -1)
+				recordRange(s, i, 1)
+				return 1
 			}
 			if mo, ok := parseMemOp(b0[2:], in0.Offset, 2, r0, prog, &sm); ok && 2+mo.byteLen == len(b0) {
-				emitOp(visImul)
-				enc.putUniform(0, 3)
-				enc.putBit(false, 2048)
-				emitReg(2, int((b0[2]>>3)&7))
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				i++
-				continue
+				s.putOp(e, i, visImul)
+				if s.st != nil {
+					s.st.Imul[0]++
+				}
+				e.putCDF(0, m.ImulCDF[:])
+				e.putBit(false, 2048)
+				s.putReg(e, regCtxAluDst, int((b0[2]>>3)&7))
+				s.putMemOp(e, 3, mo)
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 		if r0 == nil && len(b0) == 3 && b0[0] == 0x6B && (b0[1]&0xC0) == 0xC0 {
-			emitOp(visImul)
-			enc.putUniform(1, 3) // 6B reg, reg, imm8
-			emitReg(2, int((b0[1]>>3)&7))
-			emitReg(3, int(b0[1]&7))
-			putS32(&enc, m, st, int32(int8(b0[2])))
-			i++
-			continue
+			s.putOp(e, i, visImul)
+			if s.st != nil {
+				s.st.Imul[1]++
+			}
+			e.putCDF(1, m.ImulCDF[:])
+			s.putReg(e, regCtxAluDst, int((b0[1]>>3)&7))
+			s.putRegPartner(e, regCtxPartner, int(b0[1]&7), -1)
+			s.putImm8(e, int8(b0[2]))
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 6 && b0[0] == 0x69 && (b0[1]&0xC0) == 0xC0 {
-			emitOp(visImul)
-			enc.putUniform(2, 3) // 69 reg, reg, imm32
-			emitReg(2, int((b0[1]>>3)&7))
-			emitReg(3, int(b0[1]&7))
-			putS32(&enc, m, st, int32(binary.LittleEndian.Uint32(b0[2:6])))
-			i++
-			continue
+			s.putOp(e, i, visImul)
+			if s.st != nil {
+				s.st.Imul[2]++
+			}
+			e.putCDF(2, m.ImulCDF[:])
+			s.putReg(e, regCtxAluDst, int((b0[1]>>3)&7))
+			s.putRegPartner(e, regCtxPartner, int(b0[1]&7), -1)
+			s.putImm32(e, int32(binary.LittleEndian.Uint32(b0[2:6])))
+			recordRange(s, i, 1)
+			return 1
 		}
-		// 56: 8-bit movb / alub reg/imm/mem
+		// 8-bit movb / alub
 		if r0 == nil && len(b0) == 2 && b0[0] >= 0xB0 && b0[0] <= 0xB7 {
-			emitOp(visByteOp)
-			enc.putUniform(0, 6) // movb $imm8, %r8
-			emitReg(1, int(b0[0]-0xB0))
-			putS32(&enc, m, st, int32(int8(b0[1])))
-			i++
-			continue
+			s.putOp(e, i, visByteOp)
+			if s.st != nil {
+				s.st.ByteOp[0]++
+			}
+			e.putCDF(0, m.ByteOpCDF[:])
+			s.putReg(e, regCtxByte, int(b0[0]-0xB0))
+			s.putImm8(e, int8(b0[1]))
+			recordRange(s, i, 1)
+			return 1
 		}
 		if len(b0) >= 2 && (b0[0] == 0x88 || b0[0] == 0x8A) {
 			if r0 == nil && len(b0) == 2 && (b0[1]&0xC0) == 0xC0 && b0[0] == 0x88 {
-				emitOp(visByteOp)
-				enc.putUniform(1, 6) // movb %r8, %r8
-				emitReg(1, int((b0[1]>>3)&7))
-				emitReg(3, int(b0[1]&7))
-				i++
-				continue
+				s.putOp(e, i, visByteOp)
+				if s.st != nil {
+					s.st.ByteOp[1]++
+				}
+				e.putCDF(1, m.ByteOpCDF[:])
+				s.putReg(e, regCtxByte, int((b0[1]>>3)&7))
+				s.putRegPartner(e, regCtxByte, int(b0[1]&7), -1)
+				recordRange(s, i, 1)
+				return 1
 			}
 			if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen == len(b0) {
-				emitOp(visByteOp)
-				if b0[0] == 0x88 {
-					enc.putUniform(2, 6) // movb %r8, mem
-				} else {
-					enc.putUniform(3, 6) // movb mem, %r8
+				s.putOp(e, i, visByteOp)
+				kind := 2
+				if b0[0] == 0x8A {
+					kind = 3
 				}
-				emitReg(1, int((b0[1]>>3)&7))
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				i++
-				continue
+				if s.st != nil {
+					s.st.ByteOp[kind]++
+				}
+				e.putCDF(kind, m.ByteOpCDF[:])
+				s.putReg(e, regCtxByte, int((b0[1]>>3)&7))
+				s.putMemOp(e, 2, mo)
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 		if len(b0) >= 3 && b0[0] == 0xC6 && ((b0[1]>>3)&7) == 0 {
 			if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen+1 == len(b0) {
-				emitOp(visByteOp)
-				enc.putUniform(4, 6) // movb $imm8, mem
-				putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-				putS32(&enc, m, st, int32(int8(b0[1+mo.byteLen])))
-				i++
-				continue
+				s.putOp(e, i, visByteOp)
+				if s.st != nil {
+					s.st.ByteOp[4]++
+				}
+				e.putCDF(4, m.ByteOpCDF[:])
+				s.putMemOp(e, 2, mo)
+				s.putImm8(e, int8(b0[1+mo.byteLen]))
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 		if (r0 == nil && len(b0) == 2 && (b0[0]&0xC7) == 0x04) ||
 			(len(b0) >= 3 && b0[0] == 0x80) {
 			if r0 == nil && len(b0) == 2 && (b0[0]&0xC7) == 0x04 {
-				emitOp(visByteOp)
-				enc.putUniform(5, 6) // alub $imm8, %al/r8/mem
-				emitAlu(int((b0[0] >> 3) & 7))
-				enc.putBit(true, 2048) // reg
-				emitReg(2, 0)
-				putS32(&enc, m, st, int32(int8(b0[1])))
-				i++
-				continue
+				s.putOp(e, i, visByteOp)
+				if s.st != nil {
+					s.st.ByteOp[5]++
+				}
+				e.putCDF(5, m.ByteOpCDF[:])
+				s.putAlu(e, 0, int((b0[0]>>3)&7))
+				e.putBit(true, 2048)
+				s.putReg(e, regCtxByte, 0)
+				s.putImm8(e, int8(b0[1]))
+				recordRange(s, i, 1)
+				return 1
 			}
 			if r0 == nil && len(b0) == 3 && b0[0] == 0x80 && (b0[1]&0xC0) == 0xC0 && (b0[1]&7) != 0 {
-				emitOp(visByteOp)
-				enc.putUniform(5, 6)
-				emitAlu(int((b0[1] >> 3) & 7))
-				enc.putBit(true, 2048)
-				emitReg(2, int(b0[1]&7))
-				putS32(&enc, m, st, int32(int8(b0[2])))
-				i++
-				continue
+				s.putOp(e, i, visByteOp)
+				if s.st != nil {
+					s.st.ByteOp[5]++
+				}
+				e.putCDF(5, m.ByteOpCDF[:])
+				s.putAlu(e, 0, int((b0[1]>>3)&7))
+				e.putBit(true, 2048)
+				s.putReg(e, regCtxByte, int(b0[1]&7))
+				s.putImm8(e, int8(b0[2]))
+				recordRange(s, i, 1)
+				return 1
 			}
 			if b0[0] == 0x80 {
 				if mo, ok := parseMemOp(b0[1:], in0.Offset, 1, r0, prog, &sm); ok && 1+mo.byteLen+1 == len(b0) {
-					emitOp(visByteOp)
-					enc.putUniform(5, 6)
-					emitAlu(int((b0[1] >> 3) & 7))
-					enc.putBit(false, 2048)
-					putMemOp(&enc, m, st, mo, numCSyms, roLen, daLen, bssLen, roStarts)
-					putS32(&enc, m, st, int32(int8(b0[1+mo.byteLen])))
-					i++
-					continue
+					s.putOp(e, i, visByteOp)
+					if s.st != nil {
+						s.st.ByteOp[5]++
+					}
+					e.putCDF(5, m.ByteOpCDF[:])
+					s.putAlu(e, 0, int((b0[1]>>3)&7))
+					e.putBit(false, 2048)
+					s.putMemOp(e, 2, mo)
+					s.putImm8(e, int8(b0[1+mo.byteLen]))
+					recordRange(s, i, 1)
+					return 1
 				}
 			}
 		}
-		// 57: xchg eax,r (91..97) / setcc (0F 9x) / 1-byte string+flag / rep string
+		// MiscShort
 		if r0 == nil && len(b0) == 1 && b0[0] >= 0x91 && b0[0] <= 0x97 {
-			emitOp(visMiscShort)
-			enc.putUniform(0, 4)
-			emitReg(1, int(b0[0]-0x90))
-			i++
-			continue
+			s.putOp(e, i, visMiscShort)
+			if s.st != nil {
+				s.st.Misc[0]++
+			}
+			e.putCDF(0, m.MiscCDF[:])
+			s.putRegCore(e, regCtxMovDst, int(b0[0]-0x90), 0, true, true)
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 3 && b0[0] == 0x0F && b0[1] >= 0x90 && b0[1] <= 0x9F && (b0[2]&0xF8) == 0xC0 {
-			emitOp(visMiscShort)
-			enc.putUniform(1, 4)
-			emitCC(int(b0[1] - 0x90))
-			emitReg(1, int(b0[2]&7))
-			i++
-			continue
+			s.putOp(e, i, visMiscShort)
+			if s.st != nil {
+				s.st.Misc[1]++
+			}
+			e.putCDF(1, m.MiscCDF[:])
+			s.putCC(e, 2, int(b0[1]-0x90))
+			s.putReg(e, regCtxByte, int(b0[2]&7))
+			recordRange(s, i, 1)
+			return 1
 		}
 		if r0 == nil && len(b0) == 1 {
 			mid := -1
@@ -1723,69 +1487,205 @@ func encodeImpl(prog *ir.Program, m *Model, st *Stats) []byte {
 				}
 			}
 			if mid >= 0 {
-				emitOp(visMiscShort)
-				enc.putUniform(2, 4)
-				enc.putUniform(uint32(mid), uint32(len(misc1ByteTbl)))
-				i++
-				continue
+				s.putOp(e, i, visMiscShort)
+				if s.st != nil {
+					s.st.Misc[2]++
+					s.st.Misc1Byte[mid]++
+				}
+				e.putCDF(2, m.MiscCDF[:])
+				e.putCDF(mid, m.Misc1ByteCDF[:])
+				if b0[0] == 0xC9 {
+					s.clearShadowStack()
+				}
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 		if r0 == nil && len(b0) == 2 && b0[0] == 0xF3 {
 			mid := -1
-			for k := 0; k < 10; k++ { // string ops in misc1ByteTbl[0..9]
+			for k := 0; k < 10; k++ {
 				if b0[1] == misc1ByteTbl[k] {
 					mid = k
 					break
 				}
 			}
 			if mid >= 0 {
-				emitOp(visMiscShort)
-				enc.putUniform(3, 4)
-				enc.putUniform(uint32(mid), 10)
-				i++
-				continue
+				s.putOp(e, i, visMiscShort)
+				if s.st != nil {
+					s.st.Misc[3]++
+					s.st.Misc1Byte[mid]++
+				}
+				e.putCDF(3, m.MiscCDF[:])
+				var w [10]uint32
+				for k := 0; k < 10; k++ {
+					w[k] = uint32(m.Misc1ByteCDF[k+1] - m.Misc1ByteCDF[k])
+				}
+				e.putWeights(mid, w[:])
+				recordRange(s, i, 1)
+				return 1
 			}
 		}
 
+		// visBitMisc
+		if r0 == nil && len(b0) == 2 && b0[0] == 0x87 && (b0[1]&0xC0) == 0xC0 {
+			r1 := int((b0[1] >> 3) & 7)
+			s.putOp(e, i, visBitMisc)
+			if s.st != nil {
+				s.st.BitMisc[0]++
+			}
+			e.putCDF(0, m.BitMiscCDF[:])
+			s.putReg(e, regCtxMovDst, r1)
+			s.putRegPartnerDiff(e, regCtxPartner, int(b0[1]&7), r1)
+			recordRange(s, i, 1)
+			return 1
+		}
+		if len(b0) >= 3 && b0[0] == 0x0F && (b0[1] == 0xBC || b0[1] == 0xBD) {
+			if r0 == nil && len(b0) == 3 && (b0[2]&0xC0) == 0xC0 {
+				s.putOp(e, i, visBitMisc)
+				if s.st != nil {
+					s.st.BitMisc[1]++
+				}
+				e.putCDF(1, m.BitMiscCDF[:])
+				e.putBit(b0[1] == 0xBD, 2048)
+				e.putBit(true, 2800)
+				s.putReg(e, regCtxAluDst, int((b0[2]>>3)&7))
+				s.putRegPartner(e, regCtxPartner, int(b0[2]&7), -1)
+				recordRange(s, i, 1)
+				return 1
+			}
+			if mo, ok := parseMemOp(b0[2:], in0.Offset, 2, r0, prog, &sm); ok && 2+mo.byteLen == len(b0) {
+				s.putOp(e, i, visBitMisc)
+				if s.st != nil {
+					s.st.BitMisc[1]++
+				}
+				e.putCDF(1, m.BitMiscCDF[:])
+				e.putBit(b0[1] == 0xBD, 2048)
+				e.putBit(false, 2800)
+				s.putReg(e, regCtxAluDst, int((b0[2]>>3)&7))
+				s.putMemOp(e, 3, mo)
+				recordRange(s, i, 1)
+				return 1
+			}
+		}
+		if len(b0) >= 3 && b0[0] == 0x0F && b0[1] >= 0x40 && b0[1] <= 0x4F {
+			if r0 == nil && len(b0) == 3 && (b0[2]&0xC0) == 0xC0 {
+				s.putOp(e, i, visBitMisc)
+				if s.st != nil {
+					s.st.BitMisc[2]++
+				}
+				e.putCDF(2, m.BitMiscCDF[:])
+				s.putCC(e, 2, int(b0[1]-0x40))
+				e.putBit(true, 2400)
+				s.putReg(e, regCtxMovDst, int((b0[2]>>3)&7))
+				s.putRegPartner(e, regCtxPartner, int(b0[2]&7), -1)
+				recordRange(s, i, 1)
+				return 1
+			}
+			if mo, ok := parseMemOp(b0[2:], in0.Offset, 2, r0, prog, &sm); ok && 2+mo.byteLen == len(b0) {
+				s.putOp(e, i, visBitMisc)
+				if s.st != nil {
+					s.st.BitMisc[2]++
+				}
+				e.putCDF(2, m.BitMiscCDF[:])
+				s.putCC(e, 2, int(b0[1]-0x40))
+				e.putBit(false, 2400)
+				s.putReg(e, regCtxMovDst, int((b0[2]>>3)&7))
+				s.putMemOp(e, 3, mo)
+				recordRange(s, i, 1)
+				return 1
+			}
+		}
+		if r0 == nil && len(b0) == 2 && b0[0] >= 0xD8 && b0[0] <= 0xDF && b0[1] >= 0xC0 {
+			s.putOp(e, i, visBitMisc)
+			if s.st != nil {
+				s.st.BitMisc[3]++
+			}
+			e.putCDF(3, m.BitMiscCDF[:])
+			e.putUniform(uint32(b0[0]-0xD8), 8)
+			e.putUniform(uint32(b0[1]-0xC0), 64)
+			recordRange(s, i, 1)
+			return 1
+		}
+		if r0 == nil && len(b0) == 3 && b0[0] == 0x0F && (b0[1] == 0xA3 || b0[1] == 0xAB || b0[1] == 0xB3 || b0[1] == 0xBB) && (b0[2]&0xC0) == 0xC0 {
+			s.putOp(e, i, visBitMisc)
+			if s.st != nil {
+				s.st.BitMisc[4]++
+			}
+			e.putCDF(4, m.BitMiscCDF[:])
+			e.putUniform(uint32((b0[1]-0xA3)/8), 4)
+			s.putReg(e, regCtxAluDst, int((b0[2]>>3)&7))
+			s.putRegPartner(e, regCtxPartner, int(b0[2]&7), -1)
+			recordRange(s, i, 1)
+			return 1
+		}
+
 		// Universal lossless fallback: visRaw
-		emitOp(visRaw)
-		enc.putUniform(uint32(len(b0)-1), 15)
-		enc.putBit(r0 != nil, 1200)
+		s.putOp(e, i, visRaw)
+		e.setTag("raw")
+		if s.st != nil {
+			s.st.RawLen[len(b0)-1]++
+		}
+		e.putCDF(len(b0)-1, m.RawLenCDF[:])
+		e.putBit(r0 != nil, 800)
 		roff := -1
 		if r0 != nil {
 			roff = int(r0.Offset - in0.Offset)
-			enc.putUniform(uint32(roff), uint32(len(b0)))
-			enc.putBit(r0.Type == ir.RelocPC32, 400)
-			putRelocOnly(&enc, m, st, fillRelocTarget(prog, &sm, r0), numCSyms, roLen, daLen, bssLen, roStarts)
+			e.putUniform(uint32(roff), uint32(len(b0)))
+			e.putBit(r0.Type == ir.RelocPC32, 400)
+			s.putRelocOnly(e, fillRelocTarget(prog, &sm, r0))
 		}
 		for k, v := range b0 {
 			if r0 != nil && k >= roff && k < roff+4 {
 				continue
 			}
-			if st != nil {
-				st.RawByte[v]++
+			if s.st != nil {
+				s.st.RawByte[v]++
 			}
-			enc.putCDF(int(v), m.RawByteCDF[:])
+			e.putCDF(int(v), m.RawByteCDF[:])
 		}
-		i++
+		recordRange(s, i, 1)
+		return 1
+	}
+
+	for i := 0; i < nins; {
+		i += encodeStep(&enc, cs, i, true, true)
+	}
+
+	// End of instruction stream
+	cs.putOp(&enc, nins, visEOF)
+
+	// 6. Extra global .text symbol instruction indices
+	if extraGlobs > 0 {
+		enc.setTag("globsym")
+		for _, pidx := range sm.globProgIdx[startG:] {
+			s := &prog.Syms[pidx]
+			if s.Section == ir.SecText {
+				idx := findInsnByOff(prog, s.Value)
+				if idx < 0 {
+					idx = 0
+				}
+				putUniformAny(&enc, uint32(idx), uint32(nins+1))
+			}
+		}
 	}
 
 	// 7. Non-.text relocations
 	if numDataRelocs > 0 {
-		putU32Small(&enc, m, st, uint32(numDataRelocs))
+		enc.setTag("datareloc")
+		putU32Ctx(&enc, m, st, intCtxSmall, uint32(numDataRelocs-1), 0xFFFFFFFF)
 		for r := range prog.Relocs {
 			rel := &prog.Relocs[r]
 			if rel.Section == ir.SecText {
 				continue
 			}
 			enc.putBit(rel.Section == ir.SecRodata, 1024)
-			putU32Small(&enc, m, st, rel.Offset)
+			putU32Ctx(&enc, m, st, intCtxLen, rel.Offset, 0xFFFFFFFF)
 			irv := fillRelocTarget(prog, &sm, rel)
 			enc.putUniform(uint32(irv.kind), 5)
 			if irv.kind == 4 && numCSyms > 1 {
 				enc.putUniform(irv.symIdx, uint32(numCSyms))
 			}
-			putS32(&enc, m, st, irv.addend)
+			putS32Ctx(&enc, m, st, intCtxImm32, irv.addend, 0xFFFFFFFF)
 		}
 	}
 
